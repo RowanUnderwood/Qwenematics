@@ -1,8 +1,18 @@
-"""settings.yaml loader. One Settings object per process; paths resolved against the repo."""
+"""settings.yaml loader. One Settings object per process; paths resolved against the repo.
+
+Machine profiles: settings.yaml `profiles: {<name>: {...}}` blocks are deep-merged over the
+base settings (a profile's `comfy.servers` replaces the server map whole). The profile is
+chosen by env QWENEMATICS_PROFILE, else the state file's `profile` (Settings tab), else the
+first profile whose `detect_gpu` appears in nvidia-smi's GPU names. "desktop" (or "none")
+means the base settings. A change of profile applies on the next start.
+"""
 from __future__ import annotations
 
+import copy
 import json
-from dataclasses import dataclass
+import os
+import subprocess
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -10,32 +20,58 @@ from typing import Any
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
+PROFILE_ENV = "QWENEMATICS_PROFILE"
+NO_PROFILE = ("", "desktop", "none", "base")
+REPLACED = {("comfy", "servers")}       # profile values that replace the base value instead of merging into it
 
 
 @dataclass
 class Settings:
     raw: dict[str, Any]
     path: Path
+    profile: str | None = None           # active machine profile; None = base settings (desktop)
+    profile_source: str = "none"         # env | state | auto | none
+    base_raw: dict[str, Any] | None = field(default=None, repr=False)
 
     def _p(self, value: str) -> Path:
         p = Path(value)
         return p if p.is_absolute() else ROOT / p
 
     @property
+    def profiles(self) -> list[str]:
+        return list(((self.base_raw or self.raw).get("profiles") or {}).keys())
+
+    @property
     def comfy_dir(self) -> Path:
         return Path(self.raw["comfy"]["comfy_dir"])
 
+    def _comfy_sub(self, key: str, default: str) -> Path:
+        v = self.raw["comfy"].get(key)
+        return Path(v) if v else self.comfy_dir / default
+
     @property
     def comfy_input_dir(self) -> Path:
-        return self.comfy_dir / "input"
+        return self._comfy_sub("input_dir", "input")
 
     @property
     def comfy_output_dir(self) -> Path:
-        return self.comfy_dir / "output"
+        return self._comfy_sub("output_dir", "output")
+
+    @property
+    def comfy_temp_dir(self) -> Path:
+        return self._comfy_sub("temp_dir", "temp")
 
     @property
     def servers(self) -> dict[str, dict]:
         return self.raw["comfy"]["servers"]
+
+    @property
+    def single_gpu(self) -> bool:
+        """One GPU renders both Krea and MiniMax: the image and video servers are one ComfyUI."""
+        if self.raw.get("single_gpu"):
+            return True
+        sv = self.servers
+        return "image" in sv and "video" in sv and sv["image"]["url"].rstrip("/") == sv["video"]["url"].rstrip("/")
 
     def server_launcher(self, name: str) -> Path | None:
         l = self.servers[name].get("launcher")
@@ -94,13 +130,77 @@ class Settings:
         return self._p(self.raw.get("projects_root", "projects"))
 
     def save(self):
-        self.path.write_text(yaml.safe_dump(self.raw, sort_keys=False, allow_unicode=True), encoding="utf-8")
+        data = self.base_raw if self.base_raw is not None else self.raw     # never bake a profile into the base
+        self.path.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
 
 
 @lru_cache(maxsize=1)
 def get_settings(path: str | None = None) -> Settings:
     p = Path(path) if path else ROOT / "settings.yaml"
-    return Settings(yaml.safe_load(p.read_text(encoding="utf-8")), p)
+    return build_settings(yaml.safe_load(p.read_text(encoding="utf-8")), p)
+
+
+def build_settings(base: dict, path: Path, gpu_names=None) -> Settings:
+    """Settings from the base yaml with the chosen machine profile merged in."""
+    profiles = base.get("profiles") or {}
+    name, source = choose_profile(base, gpu_names)
+    raw = copy.deepcopy(base)
+    if name:
+        raw = merge_profile(raw, profiles[name])
+    return Settings(raw, path, name, source, base)
+
+
+def choose_profile(base: dict, gpu_names=None) -> tuple[str | None, str]:
+    """(profile name or None, where it came from). gpu_names: callable for tests."""
+    profiles = base.get("profiles") or {}
+
+    def pick(v: str | None, src: str):
+        v = (v or "").strip()
+        if v.lower() in NO_PROFILE:
+            return None, src
+        if v not in profiles:
+            raise ValueError(f"unknown settings profile {v!r} (have {sorted(profiles)})")
+        return v, src
+
+    env = os.environ.get(PROFILE_ENV)
+    if env is not None:
+        return pick(env, "env")
+    root = Path(base.get("projects_root", "projects"))
+    st = load_state(root if root.is_absolute() else ROOT / root).get("profile")
+    if st and (st.lower() in NO_PROFILE or st in profiles):    # a stale name falls through to auto
+        return pick(st, "state")
+    names = None
+    for n, prof in profiles.items():
+        want = (prof or {}).get("detect_gpu")
+        if want:
+            names = names if names is not None else (gpu_names or detect_gpus)()
+            if any(want.lower() in g.lower() for g in names):
+                return n, "auto"
+    return None, "none"
+
+
+def merge_profile(base: dict, prof: dict, _path: tuple = ()) -> dict:
+    out = dict(base)
+    for k, v in (prof or {}).items():
+        if k == "detect_gpu" and not _path:
+            continue
+        p = (*_path, k)
+        if isinstance(v, dict) and isinstance(out.get(k), dict) and p not in REPLACED:
+            out[k] = merge_profile(out[k], v, p)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+@lru_cache(maxsize=1)
+def detect_gpus() -> tuple[str, ...]:
+    """NVIDIA GPU names on this machine (empty when nvidia-smi is missing or fails)."""
+    try:
+        r = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], capture_output=True,
+                           text=True, timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return tuple(l.strip() for l in r.stdout.splitlines() if l.strip())
+    except (OSError, subprocess.SubprocessError):
+        return ()
 
 
 def normalize_llm_url(url: str) -> str:

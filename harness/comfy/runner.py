@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import shutil
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -32,16 +33,21 @@ class RenderResult:
 class Runner:
     def __init__(self, registry: Registry, clients: dict[str, ComfyClient],
                  object_info: dict[str, dict], comfy_dir: Path,
-                 overrides: dict[str, dict[str, dict]] | None = None):
+                 overrides: dict[str, dict[str, dict]] | None = None, *,
+                 input_dir: Path | None = None, output_dir: Path | None = None, temp_dir: Path | None = None,
+                 patches: dict[str, dict[str, dict]] | None = None):
         """overrides: server -> workflow id -> params that server needs (e.g. a text
-        encoder its GPU runs natively), applied only when rendering there."""
+        encoder its GPU runs natively), applied only when rendering there.
+        input/output/temp_dir: where ComfyUI really keeps them, when not under comfy_dir
+        (Comfy Desktop keeps them in a shared folder)."""
         self.registry = registry
         self.overrides = overrides or {}
+        self.patches = patches or {}        # server -> workflow id -> graph_patches (node swaps / bypasses)
         self.clients = clients
         self.object_info = object_info
-        self.input_dir = comfy_dir / "input"
-        self.output_dir = comfy_dir / "output"
-        self.temp_dir = comfy_dir / "temp"
+        self.input_dir = input_dir or comfy_dir / "input"
+        self.output_dir = output_dir or comfy_dir / "output"
+        self.temp_dir = temp_dir or comfy_dir / "temp"
 
     def client_for(self, wv: WorkflowVersion) -> ComfyClient:
         return self.clients[wv.manifest["server"]]
@@ -71,7 +77,8 @@ class Runner:
 
             prompt = wv.build(graph, params, mode=mode, pictures=pic_names, handoff=hand_names,
                               object_info=self.object_info.get(server),
-                              filename_prefix=f"harness/{tag}")
+                              filename_prefix=f"harness/{tag}",
+                              patches=self.patches.get(server, {}).get(wv.id))
             prompt_id, files = await client.run(prompt, on_progress=on_progress)
 
             outputs: dict[str, list[Path]] = {}
@@ -109,15 +116,22 @@ class Runner:
             paths.append(folder / f.extra["workflow"])
         return paths
 
-    def _delete(self, paths: list[Path]) -> list[Path]:
+    def _delete(self, paths: list[Path], retries: int = 4) -> list[Path]:
+        """A just-written file can be locked for a moment (seen on the RTX Spark: Defender
+        scanning the new PNG), so a failed delete is retried briefly before it's reported."""
         left = []
         for p in paths:
-            try:
-                if p.is_file():
-                    p.unlink()
-            except OSError as e:
-                log.warning("could not delete %s: %s", p, e)
-                left.append(p)
+            for attempt in range(retries + 1):
+                try:
+                    if p.is_file():
+                        p.unlink()
+                    break
+                except OSError as e:
+                    if attempt == retries:
+                        log.warning("could not delete %s: %s", p, e)
+                        left.append(p)
+                    else:
+                        time.sleep(0.25 * (attempt + 1))
         return left
 
 

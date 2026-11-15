@@ -95,11 +95,15 @@ class WorkflowVersion:
     # ------------------------------------------------------------ graph build
     def build(self, graph: str, params: dict[str, Any], *, mode: str | None = None,
               pictures: list[str] = (), handoff: dict[str, str] | None = None,
-              object_info: dict | None = None, filename_prefix: str | None = None) -> dict:
-        """Return a ready-to-queue API prompt for one graph of this workflow."""
+              object_info: dict | None = None, filename_prefix: str | None = None,
+              patches: dict[str, Any] | None = None) -> dict:
+        """Return a ready-to-queue API prompt for one graph of this workflow.
+        patches: the server's graph_patches for this workflow (see apply_patches)."""
         if graph not in self.graphs:
             raise WorkflowError(f"{self.key} has no graph '{graph}'")
         api = copy.deepcopy(self.graphs[graph])
+        if patches:
+            apply_patches(api, patches, object_info)
 
         for name, value in params.items():
             spec = self.params.get(name)
@@ -167,15 +171,36 @@ class WorkflowVersion:
         return h.format(duration=f"{duration:.2f}", last_shot=last_shot) if h else None
 
     # ------------------------------------------------------------ checks
-    def check_against_server(self, object_info: dict) -> list[str]:
+    def check_against_server(self, object_info: dict, overrides: dict[str, Any] | None = None,
+                             patches: dict[str, Any] | None = None) -> list[str]:
         """Disable this version if the server lacks a node, model, or LoRA it needs."""
-        self.problems = self.problems_on(object_info)
+        self.problems = self.problems_on(object_info, overrides, patches)
         return self.problems
 
-    def problems_on(self, object_info: dict) -> list[str]:
-        """What would stop this version running on a server with this object_info (no side effects)."""
+    def _with_overrides(self, overrides: dict[str, Any]) -> dict[str, dict]:
+        """The graphs with a server's param overrides written into their target inputs."""
+        graphs = copy.deepcopy(self.graphs)
+        for name, value in overrides.items():
+            for t in self.params.get(name, {}).get("targets", []):
+                for graph in graphs.values():
+                    if t["node"] in graph:
+                        graph[t["node"]]["inputs"][t["input"]] = value
+        return graphs
+
+    def problems_on(self, object_info: dict, overrides: dict[str, Any] | None = None,
+                    patches: dict[str, Any] | None = None) -> list[str]:
+        """What would stop this version running on a server with this object_info (no side effects).
+        overrides: that server's param_overrides for this workflow (e.g. another unet file),
+        checked in place of the defaults they replace. patches: its graph_patches, checked
+        as they will run (a bypassed node's class need not exist there)."""
+        overrides = overrides or {}
         problems = []
-        for gname, graph in self.graphs.items():
+        graphs = self._with_overrides(overrides) if overrides else self.graphs
+        if patches:
+            graphs = copy.deepcopy(graphs)
+            for graph in graphs.values():
+                apply_patches(graph, patches, object_info)
+        for gname, graph in graphs.items():
             for e in g.validate(graph, object_info):
                 if "PLACEHOLDER" not in e:
                     problems.append(f"[{gname}] {e}")
@@ -184,9 +209,31 @@ class WorkflowVersion:
                 if not any(t["node"] in gr for gr in self.graphs.values()):
                     problems.append(f"param {name}: node {t['node']} not in any graph")
             ch = self.choices(name, object_info) if "choices_from" in spec else None
-            if ch and "default" in spec and spec["default"] not in ch:
+            if ch and name in overrides:
+                if overrides[name] not in ch:
+                    problems.append(f"param {name}: override {overrides[name]!r} not on server")
+            elif ch and "default" in spec and spec["default"] not in ch:
                 problems.append(f"param {name}: default {spec['default']!r} not on server")
         return problems
+
+
+def apply_patches(api: dict, patches: dict[str, Any], object_info: dict | None) -> dict:
+    """A server's graph_patches for one workflow, in place on an API graph:
+      swap_class:   {OldClass: NewClass}  a drop-in node with the same inputs and outputs
+      bypass_class: [Class, ...]          every such node bypassed (ComfyUI's bypass rule)"""
+    for node in api.values():
+        new = (patches.get("swap_class") or {}).get(node["class_type"])
+        if new:
+            node["class_type"] = new
+    bypass = set(patches.get("bypass_class") or ())
+    if bypass:
+        ids = [k for k, v in api.items() if v["class_type"] in bypass]
+        if ids and not object_info:
+            raise WorkflowError("bypass patches need the server's object_info")
+        for k in ids:
+            if k in api:
+                g.bypass_node(api, k, object_info)
+    return api
 
 
 def load_version(path: Path) -> WorkflowVersion:
@@ -232,9 +279,14 @@ class Registry:
         wf_id, _, version = key.partition("@")
         return self.get(wf_id, version or None)
 
-    def check_all(self, object_info_by_server: dict[str, dict]):
+    def check_all(self, object_info_by_server: dict[str, dict],
+                  overrides_by_server: dict[str, dict[str, dict]] | None = None,
+                  patches_by_server: dict[str, dict[str, dict]] | None = None):
+        """overrides/patches_by_server: server -> workflow id -> param_overrides / graph_patches (settings.yaml)."""
         for vs in self.versions.values():
             for wv in vs.values():
-                oi = object_info_by_server.get(wv.manifest.get("server"))
+                server = wv.manifest.get("server")
+                oi = object_info_by_server.get(server)
                 if oi is not None:
-                    wv.check_against_server(oi)
+                    wv.check_against_server(oi, ((overrides_by_server or {}).get(server) or {}).get(wv.id),
+                                            ((patches_by_server or {}).get(server) or {}).get(wv.id))

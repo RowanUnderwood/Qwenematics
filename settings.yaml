@@ -69,3 +69,46 @@ power:                           # caps so three GPUs can render at once on the 
   restore_after_s: 60            # stock limits again after this long with fewer than three busy (gaps between images stay capped)
 
 projects_root: projects
+
+# Machine profiles, merged over everything above. Picked by env QWENEMATICS_PROFILE, else the
+# Settings tab (state file), else `detect_gpu` matching an nvidia-smi GPU name. "desktop" = no profile.
+# `comfy.servers` in a profile replaces the server map whole; everything else merges key by key.
+profiles:
+  spark:                         # RTX Spark laptop: everything local and offline on one GPU (unified memory)
+    detect_gpu: "RTX Spark"
+    single_gpu: true             # image and video are one ComfyUI; Krea and MiniMax take turns, emptied in between
+    comfy:
+      comfy_dir: "C:/Users/rowan/AppData/Local/Comfy-Desktop/ComfyUI-Installs/ComfyUI/ComfyUI"   # Comfy Desktop's install
+      input_dir: "C:/Users/rowan/AppData/Local/Comfy-Desktop/ComfyUI-Shared/input"              # Desktop keeps these shared
+      output_dir: "C:/Users/rowan/AppData/Local/Comfy-Desktop/ComfyUI-Shared/output"
+      servers:
+        image:                   # Krea 2
+          url: http://127.0.0.1:8188
+          launcher: launchers/comfy_spark.bat
+          expect_gpu: "RTX Spark"
+          param_overrides: &spark_overrides
+            krea2: {}            # same Krea model as the desktop (krea2_turbo_fp8)
+            # krea2: {unet: "KREA 2TurboNS_v10-nvfp4.safetensors"}   # NVFP4: Blackwell-native, try if fp8 is slow
+          graph_patches: &spark_patches
+            krea2:               # yaser-nodes can't import here (no `accelerate`); rgthree's node is the same stack
+              swap_class: {LoraLoaderStack: "Lora Loader Stack (rgthree)"}
+            minimax_h3:          # Veda needs Triton, which has no Windows-ARM64 build: plain attention instead
+              bypass_class: [VedaSparseAttention]
+        video:                   # MiniMax H3: the same ComfyUI
+          url: http://127.0.0.1:8188
+          launcher: launchers/comfy_spark.bat
+          expect_gpu: "RTX Spark"
+          param_overrides: *spark_overrides
+          graph_patches: *spark_patches
+    llm:
+      backend: local
+      base_url: http://127.0.0.1:8080
+      model: qwen36-genesis-hermes
+      launcher: "C:/Projects/Qwen 35b a3b/Launch-Qwen.bat"
+      stopper: "C:/Projects/Qwen 35b a3b/Stop-Qwen.bat"
+      media_mode: frames         # llama.cpp rejects video_url: clips go as timestamped stills
+      thinking_control: enable_thinking
+    gpu_sharing:
+      image_on_video_gpu: "off"  # nothing to borrow
+      image_jobs_in_flight: 2    # llama.cpp runs --parallel 1, so more only queues
+    power: {mode: "off"}         # one GPU: no power budget

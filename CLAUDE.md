@@ -25,6 +25,15 @@ All launchers set `CUDA_DEVICE_ORDER=PCI_BUS_ID`, so device 0 = 5090, 1 = 4090, 
 - **Settings tab:** the GUI can launch every service from there.
 - **The ⏻ Shut down button** (`POST /api/shutdown`) stops jobs cleanly, can optionally close the ComfyUI windows and Ninfer, and frees the port.
 
+### Machine profiles (the RTX Spark laptop)
+- **`settings.yaml` → `profiles`** are deep-merged over the base settings by `config.build_settings`. A profile's `comfy.servers` *replaces* the server map. Selection order: env `QWENEMATICS_PROFILE` > state file `profile` (Settings → Machine) > `detect_gpu` substring of an nvidia-smi name > none. `desktop`/`none` = base. Changing it needs a restart (clients and the pool are built once). `Settings.save()` writes the base, never the merge.
+- **`spark` profile:** everything on one RTX Spark N1X (98 GB unified memory, Windows on ARM64). ComfyUI is Comfy Desktop's install, run headless by `launchers/comfy_spark.bat` on :8188. Its input/output are in `ComfyUI-Shared`, hence `comfy.input_dir`/`output_dir`. Qwen is the local llama.cpp server from `C:\Projects\Qwen 35b a3b\Launch-Qwen.bat` on :8080. On the laptop, :8188 is ours; the Stability Matrix rule above is about the desktop.
+- **Single GPU (`single_gpu`, or image/video at one URL):** both server names stay (manifests use them) but point at one ComfyUI. `GpuPool(single=True)` runs every image on the video slot, so `loaded`/`free()` empties Krea before MiniMax and the other way round. No image starts while a shot waits. No extra servers; power is `off`.
+- **`param_overrides` count in checks:** `problems_on(oi, overrides, patches)` validates a server's overrides in place of the defaults they replace. The laptop uses the desktop's `krea2_turbo_fp8`; an NVFP4 alternative is a commented line in the profile.
+- **`graph_patches` (per server, per workflow):** `swap_class` (a drop-in node class) and `bypass_class` (bypass every node of a class), applied by `manifest.apply_patches` in `build()` and in the checks. The Spark uses them to swap yaser's `LoraLoaderStack` for rgthree's identical node (yaser needs `accelerate`) and to bypass `VedaSparseAttention` (it needs Triton; there's no Windows-ARM64 build). `graph_ops.bypass_node` works even when the bypassed class isn't installed: output slot k passes through the k-th linked input.
+- **Tests pin `QWENEMATICS_PROFILE=desktop`** (`tests/conftest.py`), so they behave the same on the laptop.
+- **`procs.listener` matches remote port 0, not `-State Listen`:** the laptop's Windows build reports listeners as FinWait1 or blank.
+
 ## Commands
 
 ```

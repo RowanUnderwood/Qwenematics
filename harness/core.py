@@ -60,7 +60,9 @@ class Harness:
         self.clients = {n: ComfyClient(c["url"], n) for n, c in s.servers.items()}
         self.object_info: dict[str, dict] = {}
         self.runner = Runner(self.registry, self.clients, self.object_info, s.comfy_dir,
-                             {n: c.get("param_overrides") or {} for n, c in s.servers.items()})
+                             {n: c.get("param_overrides") or {} for n, c in s.servers.items()},
+                             input_dir=s.comfy_input_dir, output_dir=s.comfy_output_dir, temp_dir=s.comfy_temp_dir,
+                             patches={n: c.get("graph_patches") or {} for n, c in s.servers.items()})
         self.llm = self._make_llm()
         self.review_hook: Callable[[dict], None] | None = None   # set by the server: Director.queue_review
         self.project: Project | None = None
@@ -87,7 +89,8 @@ class Harness:
                             video_extra=[n for n in self.extra if s.servers[n].get("video")],
                             video_usable=lambda n: self._extra_usable(n) and not self.minimax_on_extra.get(n),
                             power_ok=lambda: not self.power.enabled() or self.power.capped,
-                            request_power=self._request_power, on_busy=self.power.busy_changed)
+                            request_power=self._request_power, on_busy=self.power.busy_changed,
+                            single=s.single_gpu)
 
     def _extra_usable(self, name: str) -> bool:
         """An extra GPU takes images when it's up, runs Krea, and its LLM condition holds
@@ -163,7 +166,7 @@ class Harness:
         if changed:
             if full:
                 self.registry.reload()
-            self.registry.check_all(self.object_info)
+            self.registry.check_all(self.object_info, self.runner.overrides, self.runner.patches)
             self._check_krea_on_video()
         for name in self.clients:
             if name in status:
@@ -186,14 +189,18 @@ class Harness:
         except Exception as e:
             self.krea_on_video = [str(e)]
             return
+        ov = lambda server, wf: (self.runner.overrides.get(server) or {}).get(wf)
+        pt = lambda server, wf: (self.runner.patches.get(server) or {}).get(wf)
         oi = self.object_info.get("video")
-        self.krea_on_video = ["video server is down"] if oi is None else wv.problems_on(oi)
+        self.krea_on_video = (["video server is down"] if oi is None
+                              else wv.problems_on(oi, ov("video", IMAGE_WF), pt("video", IMAGE_WF)))
         for n in self.extra:
             oi = self.object_info.get(n)
-            self.krea_on_extra[n] = [f"{n} server is down"] if oi is None else wv.problems_on(oi)
+            self.krea_on_extra[n] = [f"{n} server is down"] if oi is None else wv.problems_on(oi, ov(n, IMAGE_WF), pt(n, IMAGE_WF))
             try:
                 vv = self.registry.get(VIDEO_WF)
-                self.minimax_on_extra[n] = [f"{n} server is down"] if oi is None else vv.problems_on(oi)
+                self.minimax_on_extra[n] = ([f"{n} server is down"] if oi is None
+                                            else vv.problems_on(oi, ov(n, VIDEO_WF), pt(n, VIDEO_WF)))
             except Exception as e:
                 self.minimax_on_extra[n] = [str(e)]
 

@@ -49,7 +49,19 @@ def bypass_node(api: dict, node_id: str, object_info: dict) -> None:
     """Remove node_id, wiring each consumer to the node's first input of matching type
     (the same rule ComfyUI's bypass uses). Consumers with no match are detached."""
     node = api[node_id]
-    info = object_info[node["class_type"]]
+    info = object_info.get(node["class_type"])
+    if info is None:
+        # The class isn't on this server (bypassing it is how it runs without it): no types
+        # to match, so output slot k passes through the node's k-th linked input
+        # (a MODEL -> MODEL patch node such as VedaSparseAttention: its model input).
+        links = [v for v in node["inputs"].values() if is_link(v)]
+        for cid, name, slot in list(consumers(api, node_id)):
+            if slot < len(links):
+                api[cid]["inputs"][name] = list(links[slot])
+            else:
+                del api[cid]["inputs"][name]
+        del api[node_id]
+        return
     out_types = info["output"]
     in_types = {}
     for section in ("required", "optional"):

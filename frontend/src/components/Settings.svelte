@@ -88,6 +88,15 @@ Stop the ${extra[0]} ComfyUI now and switch to Local?`)) return
     if (r) toast(r.message)
   }
 
+  const prof = $derived(app.status?.profile)   // machine profile: active, source, single_gpu, available, chosen
+  const single = $derived(!!prof?.single_gpu)
+  async function saveProfile(name) {
+    const r = await guard(() => api.put('/api/profile', { profile: name }))
+    if (!r) return
+    toast(r.source === 'env' ? 'Saved, but QWENEMATICS_PROFILE is set and wins over this choice'
+                             : 'Saved: restart Qwenematics to switch machine profile')
+  }
+
   let pw = $state(null)                  // /api/power: mode, caps, helper, gpus, message
   const loadPower = async () => { const r = await guard(() => api.get('/api/power')); if (r) pw = r }
   loadPower()
@@ -110,11 +119,25 @@ Stop the ${extra[0]} ComfyUI now and switch to Local?`)) return
 <div class="scroll pad col" style="max-width:1100px">
   <div class="row"><h2 class="grow" style="margin:0">Settings</h2>
     <button onclick={restoreDefaults} title="Reset GPU sharing and this project's settings; keeps the locked style and all work">Restore defaults…</button></div>
+  {#if prof}
+    <h2>Machine</h2>
+    <div class="card row">
+      <label class="f">Profile
+        <select value={prof.chosen} onchange={(e) => saveProfile(e.target.value)}>
+          <option value="auto">auto (detect from the GPU)</option>
+          {#each prof.available as p}<option value={p}>{p}</option>{/each}
+        </select></label>
+      <span class="muted grow" style="font-size:12px">
+        Running as <strong>{prof.active}</strong> ({prof.source === 'auto' ? 'detected from the GPU' : prof.source === 'env' ? 'QWENEMATICS_PROFILE' : prof.source === 'state' ? 'chosen here' : 'no profile matched'}){single ? '; one GPU renders both Krea and MiniMax, taking turns' : ''}.
+        A change applies after a restart.
+      </span>
+    </div>
+  {/if}
   <h2>Qwen (LLM)</h2>
   {#if llm}
     <div class="card col">
       <div class="row">
-        <label class="row"><input type="radio" value="local" bind:group={llmForm.backend} /> Local: Ninfer on the 4090 ({llm.local.model})</label>
+        <label class="row"><input type="radio" value="local" bind:group={llmForm.backend} /> Local: {single ? 'on this machine' : 'Ninfer on the 4090'} ({llm.local.model})</label>
         <label class="row"><input type="radio" value="remote" bind:group={llmForm.backend} /> Remote: llama.cpp on the LAN</label>
       </div>
       <div class="row">
@@ -147,17 +170,34 @@ Stop the ${extra[0]} ComfyUI now and switch to Local?`)) return
 
   <h2>Servers</h2>
   {#if app.status}
-    {#each Object.entries(app.status.servers) as [name, s]}
+    {#each Object.entries(app.status.servers).filter(([n]) => !(single && n === 'video')) as [name, s]}
       <div class="row card">
-        <strong style="width:60px">{name}</strong><span class="badge {s.up ? 'ok' : 'bad'}">{s.up ? 'up' : 'down'}</span>
+        <strong style="width:{single && name === 'image' ? 110 : 60}px">{single && name === 'image' ? 'image + video' : name}</strong><span class="badge {s.up ? 'ok' : 'bad'}">{s.up ? 'up' : 'down'}</span>
         <span class="muted grow">{s.url} {s.gpu || ''} {s.error || ''}</span>
         {#if s.needs_llm}<span class="badge warn">needs Remote Qwen</span>{/if}
         {#if !s.up && !s.remote && !s.needs_llm}<button onclick={() => launch(name)}>Launch</button>{/if}
-        {#if s.up && s.extra}<button onclick={() => stopServer(name)}>Stop</button>{/if}
+        {#if s.up && (s.extra || (single && name === 'image'))}<button onclick={() => stopServer(name)}>Stop</button>{/if}
       </div>
     {/each}
   {/if}
 
+  {#if single}
+    <h2>GPU sharing for images</h2>
+    <div class="card col">
+      <div class="row">
+        <label class="f">Reference jobs at once
+          <input type="number" min="1" max="8" value={gs?.image_jobs_in_flight} style="width:70px"
+                 onchange={(e) => saveSharing({ image_jobs_in_flight: +e.target.value })} /></label>
+      </div>
+      <span class="muted" style="font-size:12px">
+        One GPU: Krea and MiniMax take turns, and each is unloaded before the other loads, so they fit beside Qwen in shared memory.
+        A shot waiting for the GPU goes before images that haven't started.
+        {#if gs}Now: {gs.pool.loaded.video || 'nothing known'} loaded{gs.pool.busy.video ? ', busy' : ''}; {gs.pool.waiting_images} image(s) waiting.{/if}
+      </span>
+    </div>
+  {/if}
+
+  {#if !single}
   <h2>GPU sharing for images</h2>
   {#if gs}
     <div class="card col">
@@ -208,6 +248,7 @@ Stop the ${extra[0]} ComfyUI now and switch to Local?`)) return
       </div>
       <span class="muted" style="font-size:12px">Each GPU runs at its stock limit while at most two render. Before a third starts, all three are capped; they go back to stock 20 s after one finishes. Without the helper, at most two GPUs render at once. Only caps this app set are ever removed.</span>
     </div>
+  {/if}
   {/if}
 
   <h2>Workflows</h2>

@@ -108,7 +108,33 @@ async def status(full: bool = False):
             "gpu_pool": {**H.pool.status(), "krea_on_video_problems": H.krea_on_video[:5]},
             "project": {"name": H.project.name, "path": str(H.project.root),
                         "mode": "image" if H.image_only() else "full"} if H.project else None,
-            "director_busy": D.busy}
+            "director_busy": D.busy, "profile": _profile_view()}
+
+
+def _profile_view() -> dict:
+    s = H.settings
+    return {"active": s.profile or "desktop", "source": s.profile_source, "single_gpu": s.single_gpu,
+            "available": ["desktop", *s.profiles], "chosen": load_state(s.projects_root).get("profile") or "auto"}
+
+
+class ProfileIn(BaseModel):
+    profile: str                                 # auto | desktop | <profile name>
+
+
+@app.get("/api/profile")
+async def get_profile():
+    return _profile_view()
+
+
+@app.put("/api/profile")
+async def put_profile(body: ProfileIn):
+    """Pick the machine profile (state file). Servers and the GPU pool are built at start,
+    so it applies after a restart."""
+    s = H.settings
+    if body.profile not in ("auto", "desktop", *s.profiles):
+        raise HTTPException(400, f"unknown profile {body.profile}")
+    save_state(s.projects_root, profile=None if body.profile == "auto" else body.profile)
+    return {**_profile_view(), "restart_needed": True}
 
 
 @app.post("/api/servers/{name}/launch")
@@ -118,6 +144,12 @@ async def launch(name: str):
     path = (Path(l) if l else None) if name == "llm" else s.server_launcher(name)
     if not path or not path.exists():
         raise HTTPException(404, f"no launcher for {name}")
+    if name != "llm" and name in s.servers:
+        # Single GPU: image and video are one ComfyUI. Never start a second one on its port.
+        port = httpx.URL(s.servers[name]["url"]).port
+        if await asyncio.to_thread(procs.port_in_use, port):
+            asyncio.create_task(_announce_when_up(name))
+            return {"ok": True, "launcher": str(path), "message": f":{port} is already running"}
     subprocess.Popen(["cmd.exe", "/c", "start", "", str(path)], cwd=str(path.parent))
     asyncio.create_task(_announce_when_up(name))
     return {"ok": True, "launcher": str(path)}
@@ -145,8 +177,10 @@ async def stop_server(name: str):
     s = H.settings
     if name not in s.servers:
         raise HTTPException(404, f"no harness server {name}")
-    for k in ("image", "video"):
-        if H.queue and name == k and H.queue.pending(k):
+    shared = [k for k in ("image", "video") if k in s.servers
+              and s.servers[k]["url"].rstrip("/") == s.servers[name]["url"].rstrip("/")]
+    for k in shared or [name]:
+        if H.queue and k in ("image", "video") and H.queue.pending(k):
             raise HTTPException(409, f"{k} jobs are running on it")
     if name in H.extra and H.pool.busy.get(name):
         raise HTTPException(409, "it is rendering")

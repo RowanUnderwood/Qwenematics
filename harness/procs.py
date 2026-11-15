@@ -33,7 +33,10 @@ def _ps(script: str) -> str:
 def listener(port: int) -> dict | None:
     """The process listening on 127.0.0.1:<port>, with its parent: {pid, name, parent_pid, parent_name, parent_cmd}."""
     out = _ps(
-        f"$c = Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1;"
+        # A listener is the socket with no remote end. Not `-State Listen`: some Windows builds
+        # (seen on the RTX Spark's ARM64 Insider build) report listeners as FinWait1 or blank.
+        f"$c = Get-NetTCPConnection -LocalPort {port} -ErrorAction SilentlyContinue | "
+        "Where-Object { $_.RemotePort -eq 0 -and $_.OwningProcess -gt 0 } | Select-Object -First 1;"
         "if ($c) { $p = Get-CimInstance Win32_Process -Filter \"ProcessId=$($c.OwningProcess)\";"
         "$q = Get-CimInstance Win32_Process -Filter \"ProcessId=$($p.ParentProcessId)\";"
         "@{pid=$p.ProcessId; name=$p.Name; parent_pid=$p.ParentProcessId; parent_name=$q.Name;"
@@ -55,6 +58,10 @@ def stop_port(port: int, launcher: Path | None = None) -> str:
     if (info.get("parent_name") or "").lower() == "cmd.exe" and launcher and launcher.name.lower() in pcmd:
         target = info["parent_pid"]        # the launcher's window: /T takes python with it
     subprocess.run(["taskkill", "/PID", str(target), "/T", "/F"], capture_output=True, creationflags=NO_WINDOW)
+    if launcher and target == info["pid"]:
+        # A venv's python.exe is a shim that starts the real one, so the launcher's window
+        # is a grandparent: close it too rather than leave it at its final `pause`.
+        close_windows(launcher)
     log.info("stopped :%s (pid %s, %s)", port, target, info.get("name"))
     return f"stopped :{port} ({info.get('name')} pid {info['pid']})"
 

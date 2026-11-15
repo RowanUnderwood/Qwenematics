@@ -18,6 +18,10 @@ Rules
   clear the queue before it finished there. `usable(name)` says whether one may be used now.
 - Power: a third busy GPU needs `power_ok()` (caps applied, or capping off); otherwise the
   pool calls `request_power()` and leaves that GPU idle until the caps hold.
+- Single GPU (`single=True`, e.g. the RTX Spark laptop): image and video are one ComfyUI on
+  one GPU. Every image takes the video slot, so Krea and MiniMax never overlap and the
+  existing swap logic empties one model before the other loads. Video still comes first:
+  no image starts while a shot waits for the GPU.
 """
 from __future__ import annotations
 
@@ -46,7 +50,11 @@ class GpuPool:
                  video_usable: Callable[[str], bool] = lambda name: True,
                  power_ok: Callable[[], bool] = lambda: True,
                  request_power: Callable[[], None] = lambda: None,
-                 on_busy: Callable[[int], None] = lambda n: None):
+                 on_busy: Callable[[int], None] = lambda n: None,
+                 single: bool = False):
+        self.single = single
+        if single:              # one GPU: images run where video does; no extra servers
+            image, extra, video_extra = video, (), ()
         self.I, self.V = image, video
         self.X = list(extra)                                         # Krea-capable extra servers
         self.XV = [x for x in video_extra if x in self.X]           # ...that also take MiniMax previews
@@ -103,6 +111,12 @@ class GpuPool:
 
     def _dispatch(self):
         self._waiters = [w for w in self._waiters if not w.done()]
+        if self.single:
+            # Video first. The shot already rendering holds busy; one waiting blocks new images
+            # so they can't keep taking the GPU each time it frees.
+            while self._waiters and not self.busy[self.V] and not (self.video_demand or self._video_line):
+                self._take(self._waiters.pop(0), self.V)
+            return
         if self.X:
             return self._dispatch_n()
         while self._waiters:

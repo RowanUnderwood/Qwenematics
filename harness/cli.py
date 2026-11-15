@@ -29,8 +29,22 @@ def _clients(s) -> dict[str, ComfyClient]:
     return {name: ComfyClient(cfg["url"], name) for name, cfg in s.servers.items()}
 
 
+def _overrides(s) -> dict[str, dict]:
+    return {n: c.get("param_overrides") or {} for n, c in s.servers.items()}
+
+
+def _patches(s) -> dict[str, dict]:
+    return {n: c.get("graph_patches") or {} for n, c in s.servers.items()}
+
+
+def _runner(s, reg, clients, ois) -> Runner:
+    return Runner(reg, clients, ois, s.comfy_dir, _overrides(s), input_dir=s.comfy_input_dir,
+                  output_dir=s.comfy_output_dir, temp_dir=s.comfy_temp_dir, patches=_patches(s))
+
+
 async def cmd_status(args):
     s = get_settings()
+    print(f"  profile {s.profile or 'desktop'} ({s.profile_source}){'  single GPU' if s.single_gpu else ''}")
     clients = _clients(s)
     for name, c in clients.items():
         cfg = s.servers[name]
@@ -68,7 +82,7 @@ async def _live(s):
         if await c.alive():
             ois[name] = await c.object_info()
     reg = Registry(s.workflows_root, s.preferred_workflows)
-    reg.check_all(ois)
+    reg.check_all(ois, _overrides(s), _patches(s))
     return clients, ois, reg
 
 
@@ -123,7 +137,7 @@ async def cmd_smoke_image(args):
     wv = reg.get("krea2")
     if wv.problems:
         sys.exit(f"{wv.key} unusable: {wv.problems}")
-    runner = Runner(reg, clients, ois, s.comfy_dir)
+    runner = _runner(s, reg, clients, ois)
     dest = s.projects_root / "_smoke" / "media"
     params = wv.resolve_params({"prompt": args.prompt, "ref_kind": args.kind})
     t = time.time()
@@ -138,7 +152,7 @@ async def cmd_smoke_video(args):
     wv = reg.get("minimax_h3")
     if wv.problems:
         sys.exit(f"{wv.key} unusable: {wv.problems}")
-    runner = Runner(reg, clients, ois, s.comfy_dir)
+    runner = _runner(s, reg, clients, ois)
     dest = s.projects_root / "_smoke" / "media"
     pics = [Path(p) for p in args.pics]
     base = {"prompt": args.prompt, "duration_s": args.seconds}

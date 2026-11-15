@@ -23,6 +23,18 @@ While no video is rendering, reference images also use the 5090. Krea takes abou
 - **Several reference jobs run at once** (`image_jobs_in_flight`, default 3), so Qwen writes and critiques while the GPUs render. Chat replies can wait behind one or two of those Qwen calls.
 - **Settings tab, "GPU sharing for images"** switches this off or tunes it. Changes made there are kept in `projects/.harness_state.json` and override the defaults in `settings.yaml` → `gpu_sharing`.
 
+## Running on the RTX Spark laptop (offline, one GPU)
+
+On the RTX Spark laptop, Qwenematics picks the `spark` profile in `settings.yaml` automatically, because nvidia-smi reports "RTX Spark". Everything then runs locally and needs no network:
+- **ComfyUI:** Comfy Desktop's installed ComfyUI, started headless by `launchers\comfy_spark.bat` on port 8188 (Settings → Launch). It uses Comfy Desktop's models and input/output folders. If the Comfy Desktop app is already open on 8188, Qwenematics uses that instead.
+- **Qwen:** `C:\Projects\Qwen 35b a3b\Launch-Qwen.bat` (llama.cpp, `qwen36-genesis-hermes`, port 8080). Clips go to Qwen as timestamped stills.
+- **One GPU:** Krea and MiniMax take turns, and each is unloaded before the other loads so both fit beside Qwen in the 98 GB of shared memory. A shot waiting for the GPU goes before images that haven't started. GPU sharing and power caps don't apply.
+- **Krea** uses the same `krea2_turbo_fp8` model as the desktop. To try the Blackwell-native NVFP4 model for speed, uncomment the `KREA 2TurboNS_v10-nvfp4` line under the profile's `param_overrides`, or pick it per project in Settings → krea2 parameters → unet.
+- **Laptop-only graph changes** (`graph_patches` in the profile): the Krea LoRA stack runs on rgthree's identical `Lora Loader Stack (rgthree)`, because yaser-nodes can't import here. Veda sparse attention is bypassed, because it needs Triton, which has no Windows-on-ARM build. MiniMax uses plain attention, which is slower but gives the same kind of output.
+- **ffmpeg** is the native ARM64 build from winget (`BtbN.FFmpeg.GPL.9.0`). ComfyUI and Qwenematics both need it on PATH, so restart them after installing it.
+- **Switching profile:** Settings → Machine, or set `QWENEMATICS_PROFILE=desktop|spark`. It takes effect after a restart.
+- **Missing pieces:** `python -m harness.cli check` lists the nodes and models each workflow still needs on this machine.
+
 ## Image-only projects
 
 Tick **Image only** when creating a project if you just want pictures. It has **Chat**, **Images**, **Jobs** and **Settings**; the other tabs are greyed out, and Qwen designs finished images instead of planning shots.
