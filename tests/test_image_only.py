@@ -438,13 +438,16 @@ def test_digest_describes_the_current_look(pipeline):
     asyncio.run(go())
 
 
-def test_render_tools_say_qwen_will_not_be_woken(pipeline):
+def test_render_tools_note_follows_auto_review(pipeline):
     async def go():
         p = pipeline
         await p.h.create_project("Pics", image_only=True)
         p.capture()
         box = ToolBox(p.h)
         made = json.loads(await box.run("create_reference", {"name": "N", "kind": "concept", "description": "D"}))
+        assert "shown it" in made["note"]                      # auto_review is on by default
+        cfg = p.h.project_settings(); cfg["auto_review"] = False; p.h.set_project_settings(cfg)
+        made = json.loads(await box.run("create_reference", {"name": "M", "kind": "concept", "description": "D"}))
         revised = json.loads(await box.run("revise_reference", {"ref_id": made["ref_id"], "change": "x"}))
         assert "won't be told" in made["note"] and "won't be told" in revised["note"]
         await p.h.close_project()
@@ -595,8 +598,8 @@ def test_first_render_cannot_report_a_missing_change(pipeline, monkeypatch):
 
 def test_director_prompts_steer_retries_away_from_variations():
     image = roles.prompt_file("director_image.md")
-    assert "can't add anything that's missing" in image and "nothing wakes you" in image
-    assert "nothing wakes you" in roles.prompt_file("director.md")
+    assert "can't add anything that's missing" in image and "only run when the user sends a message" in image
+    assert "if auto-review is on" in roles.prompt_file("director.md")
     make = next(t for t in tools_for(True) if t["function"]["name"] == "make_variations")
     assert "revise_reference" in make["function"]["description"]
 

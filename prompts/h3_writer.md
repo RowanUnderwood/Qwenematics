@@ -39,13 +39,16 @@ Reply with ONLY the finished prompt, with no preamble and no code fences. Write 
 subject_definitions: one line per tracked item.
   <Subject 1> is the young knight in <Picture 1>, with short black hair, a dented steel breastplate and a red sash.
   <Subject 2> is the misty pine-forest clearing in <Picture 2>, with ...
-  A picture that is the clip's first or last frame gets its own line: <Picture 3> is the first frame of [Shot 1], showing ...
+  Only a picture loaded with role=first_frame or role=last_frame gets a line like: <Picture 3> is the first frame of [Shot 1], showing ... A role=subject picture is never a first or last frame, even a location; give it a subject line.
   A picture that only defines a subject is cited inside that subject's line and gets no line of its own.
 summary: one paragraph. It starts with a task-type prefix in square brackets, using only these types joined with " + ": reference generation, keyframe completion (when a picture is a first/last frame), audio reference. Example: "[reference generation] The target video shows <Subject 1> crossing <Subject 2> at dawn ..."
 retention_analysis: one line per label, with no speaker IDs here.
   <Subject 1> (appears in [Shot 1], [Shot 2]): fully_preserved - face, hair and armour are retained.
   Markers: fully_preserved | partially_preserved | attribute_transfer | weak_reference
-detailed_description: 350-500 words. Shot by shot: composition, subject appearance and position, environment and lighting, actions, camera motion and sound. At a subject's first clear appearance, restate its key visual features. A subject who speaks is written <Subject 1> (S1). Use "the shot begins from <Picture 3>" for frame anchors.
+detailed_description: 350-500 words. Shot by shot: composition, subject appearance and position, environment and lighting, actions, camera motion and sound. At a subject's first clear appearance, restate its key visual features. A subject who speaks is written <Subject 1> (S1). Use "the shot begins from <Picture 3>" only for a role=first_frame picture.
+
+# Story
+The harness may give you every shot of the film in order, with this one marked. Write only what this shot's description says happens. Never let a character see, learn or do what the story saves for a later shot (if a later shot is "she sees him for the first time", she must not see him here), and don't replay an earlier shot's beat.
 
 # Continuity across clips
 The harness may tell you what the previous clip ended on. Keep characters' clothing, props, lighting and screen direction consistent, and start where the previous clip left off unless the story cuts away.

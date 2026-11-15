@@ -14,7 +14,7 @@ from typing import Any
 
 from .. import styles as style_lib
 from ..config import ROOT
-from .client import LLM, LLMError, Reply
+from .client import LLM, LLMError, Reply, role_effort as _effort
 
 log = logging.getLogger(__name__)
 PROMPTS = ROOT / "prompts"
@@ -112,9 +112,9 @@ async def _non_empty(llm: LLM, messages: list[dict], reply: Reply, what: str) ->
     return text
 
 
-async def _with_lookups(llm: LLM, messages: list[dict], max_rounds: int = 3) -> str:
+async def _with_lookups(llm: LLM, messages: list[dict], max_rounds: int = 3, effort: str | None = None) -> str:
     for _ in range(max_rounds):
-        reply = await llm.chat(messages, tools=WRITER_TOOLS, max_tokens=8000)
+        reply = await llm.chat(messages, tools=WRITER_TOOLS, max_tokens=8000, effort=effort)
         if not reply.tool_calls:
             return await _non_empty(llm, messages, reply, "image prompt")
         messages = messages + [reply.as_message()]
@@ -123,10 +123,41 @@ async def _with_lookups(llm: LLM, messages: list[dict], max_rounds: int = 3) -> 
             out = lookup_pose(args.get("name", "")) if tc.name == "lookup_pose" else lookup_style(args.get("name", ""))
             messages.append({"role": "tool", "tool_call_id": tc.id, "content": out})
     msgs = messages + [{"role": "user", "content": "Now write the final prompt."}]
-    return await _non_empty(llm, msgs, await llm.chat(msgs, max_tokens=8000), "image prompt")
+    return await _non_empty(llm, msgs, await llm.chat(msgs, max_tokens=8000, effort=effort), "image prompt")
 
 
 MISSING_CHANGE_SCORE = 4
+MISSING_TRAIT_SCORE = 6     # below accept_score, so the job retries
+
+
+_FRAME_CLAIM = re.compile(r"(<Picture (\d+)>) is the (first|last) frame of", re.I)
+_BEGINS_FROM = re.compile(r"begins from (<Picture (\d+)>)", re.I)
+
+
+def fix_frame_claims(prompt: str, slots: list[dict]) -> tuple[str, int]:
+    """The writer sometimes calls a subject picture the clip's first/last frame. Only a
+    first_frame/last_frame slot may be one; reword the other claims."""
+    roles_by_pic = {int(s["slot"]): s["role"] for s in slots}
+    fixed = 0
+
+    def frame(mt: re.Match) -> str:
+        nonlocal fixed
+        if roles_by_pic.get(int(mt.group(2))) == f"{mt.group(3).lower()}_frame":
+            return mt.group(0)
+        fixed += 1
+        return f"{mt.group(1)} is a reference picture for"
+
+    def begins(mt: re.Match) -> str:
+        nonlocal fixed
+        if roles_by_pic.get(int(mt.group(2))) == "first_frame":
+            return mt.group(0)
+        fixed += 1
+        return f"opens in the setting of {mt.group(1)}"
+
+    out = _BEGINS_FROM.sub(begins, _FRAME_CLAIM.sub(frame, prompt))
+    if not any(s["role"] in ("first_frame", "last_frame") for s in slots):
+        out = re.sub(r"\s*\+\s*keyframe completion|keyframe completion\s*\+\s*", "", out)
+    return out, fixed
 
 
 async def write_krea_prompt(llm: LLM, *, bible: str, name: str, kind: str, description: str,
@@ -152,13 +183,14 @@ async def write_krea_prompt(llm: LLM, *, bible: str, name: str, kind: str, descr
     context = "EXISTING IMAGES (reuse this wording for recurring subjects)" if image_only else "PROJECT BIBLE (style, characters, places)"
     msgs = [{"role": "system", "content": prompt_file("krea_writer_image.md" if image_only else "krea_writer.md")},
             {"role": "user", "content": f"{context}:\n{bible or '(empty)'}\n\n" + "\n".join(task)}]
-    return style_lib.enforce_style(await _with_lookups(llm, msgs), style)
+    effort = _effort(llm, "krea_revision" if previous_prompt or change or critique else "krea_draft")
+    return style_lib.enforce_style(await _with_lookups(llm, msgs, effort=effort), style)
 
 
 async def write_h3_prompt(llm: LLM, *, bible: str, shot: dict, mode: str, duration: float,
                           slots: list[dict], header: str | None, previous_clip: str | None = None,
                           previous_prompt: str | None = None, critique: str | None = None,
-                          change: str | None = None, style: dict | None = None) -> str:
+                          change: str | None = None, style: dict | None = None, story: str | None = None) -> str:
     lines = [f"MODE: {mode}", f"DURATION: {duration:.2f} seconds"]
     if style:
         lines.append(f"VISUAL STYLE (locked by the user for the whole project; the reference pictures are in it): "
@@ -174,6 +206,8 @@ async def write_h3_prompt(llm: LLM, *, bible: str, shot: dict, mode: str, durati
             lines.append(f"  <Picture {s['slot']}> role={s['role']} kind={s['kind']} - {s['name']}: {s['caption'] or s['description']}")
     else:
         lines.append("LOADED PICTURES: none")
+    if story:
+        lines.append(f"\nSTORY (every shot in order; write only the one marked THIS SHOT):\n{story}")
     lines.append(f"\nSHOT: {shot.get('title', '')}\nWhat happens: {shot.get('description', '')}")
     if shot.get("dialogue"):
         lines.append(f"Dialogue (verbatim): {shot['dialogue']}")
@@ -189,31 +223,64 @@ async def write_h3_prompt(llm: LLM, *, bible: str, shot: dict, mode: str, durati
         lines.append(f"\nCritic's notes on the last render: {critique}")
     msgs = [{"role": "system", "content": prompt_file("h3_writer.md")},
             {"role": "user", "content": f"PROJECT BIBLE:\n{bible or '(empty)'}\n\n" + "\n".join(lines)}]
-    return await _non_empty(llm, msgs, await llm.chat(msgs, max_tokens=10000), "video prompt")
+    text = await _non_empty(llm, msgs, await llm.chat(msgs, max_tokens=10000, effort=_effort(llm, "h3_writer")), "video prompt")
+    text, fixed = fix_frame_claims(text, slots)
+    if fixed:
+        log.info("video prompt: reworded %d first/last-frame claim(s) about subject pictures", fixed)
+    return text
 
 
 async def critique(llm: LLM, *, intent: str, prompt: str, media: list[dict],
                    transcript: str | None = None, candidates: int = 0, image_only: bool = False,
-                   change: str | None = None) -> dict[str, Any]:
-    """`change` is what this render was asked to alter; a result that doesn't show it can't pass."""
+                   change: str | None = None, story: str | None = None) -> dict[str, Any]:
+    """`change` is what this render was asked to alter; a result that doesn't show it can't pass.
+    `story` is the whole shot list, so a clip that gets ahead of the plot is caught."""
     text = [f"INTENT: {intent}", f"PROMPT USED:\n{prompt[:6000]}"]
+    if story:
+        text.insert(0, f"STORY (every shot in order; the INTENT is the one marked THIS SHOT):\n{story}")
     if change:
         text.insert(0, f"REQUESTED CHANGE: {change}")
     if transcript:
         text.append(f"SPEECH TRANSCRIPT: {transcript}")
     if candidates:
-        text.append(f"There are {candidates} candidates, shown in order 1..{candidates}. Score the best one and set 'pick'.")
+        text.append(f"There are {candidates} candidates, shown in order 1..{candidates}. Score the best one and "
+                    f'set "pick" to its number (1-{candidates}); "pick" is required.')
     content = list(media) + [{"type": "text", "text": "\n\n".join(text)}]
     msgs = [{"role": "system", "content": prompt_file("critic_image.md" if image_only else "critic.md")},
             {"role": "user", "content": content}]
-    out = await llm.json_call(msgs, max_tokens=5000)
+    out = await llm.json_call(msgs, max_tokens=5000, effort=_effort(llm, "critic"))
+    if candidates and _pick(out, candidates) is None:
+        log.warning("critic gave no valid pick (%r); asking again", out.get("pick"))
+        again = await llm.json_call(msgs + [
+            {"role": "assistant", "content": json.dumps(out)},
+            {"role": "user", "content": f'Your reply has no valid "pick". Reply with the same JSON object plus '
+                                        f'"pick": the number (1-{candidates}) of the candidate you scored.'}],
+            max_tokens=5000, effort="none")
+        if _pick(again, candidates) is not None:
+            out = again
+    if candidates:
+        k = _pick(out, candidates)
+        out["pick"], out["pick_defaulted"] = k or 1, k is None
     out.setdefault("score", 0)
     out.setdefault("issues", [])
     out.setdefault("fix", "")
     if change and out.get("change_visible") is False:      # enforced here: the job retries only on a low score
         out["score"] = min(float(out["score"] or 0), MISSING_CHANGE_SCORE)
         out["fix"] = out["fix"] or f"The requested change is not visible. Make it dominant: {change}"
+    missing = [str(x) for x in (out.get("missing") or []) if str(x).strip()] if isinstance(out.get("missing"), list) else []
+    if missing:
+        out["missing"] = missing
+        out["score"] = min(float(out["score"] or 0), MISSING_TRAIT_SCORE)
+        out["fix"] = out["fix"] or f"Make these defining traits clearly visible: {'; '.join(missing)}"
     return out
+
+
+def _pick(out: dict, n: int) -> int | None:
+    try:
+        k = int(out.get("pick"))
+    except (TypeError, ValueError):
+        return None
+    return k if 1 <= k <= n else None
 
 
 async def caption(llm: LLM, *, image_part: dict, name: str, kind: str, image_only: bool = False) -> dict[str, Any]:

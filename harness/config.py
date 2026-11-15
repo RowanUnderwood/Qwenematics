@@ -83,7 +83,7 @@ class Settings:
     @property
     def gpu_sharing(self) -> dict:
         """settings.yaml defaults with GUI overrides from the state file applied."""
-        base = {"image_on_video_gpu": "auto", "min_backlog": 2, "image_jobs_in_flight": 3,
+        base = {"image_on_video_gpu": "auto", "min_backlog": 2, "image_jobs_in_flight": 3, "shot_jobs_in_flight": 3,
                 "est_seconds": {"image": 33, "video": 11}}
         base.update(self.raw.get("gpu_sharing") or {})
         base.update(load_state(self.projects_root).get("gpu_sharing") or {})

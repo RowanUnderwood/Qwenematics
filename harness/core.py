@@ -14,7 +14,7 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from sqlmodel import select
 
@@ -27,6 +27,7 @@ from .db import models as m
 from .db.project import Project, next_id
 from .events import bus
 from .jobs.gpu_pool import GpuPool
+from .power import PowerBudget
 from .jobs.queue import JobCtx, JobQueue
 from . import styles
 from .llm import media, roles
@@ -43,6 +44,7 @@ DEFAULT_PROJECT_SETTINGS: dict[str, Any] = {
     "krea_style": None,                          # locked style name from the Krea style library
     "params": {IMAGE_WF: {}, VIDEO_WF: {}},     # user-locked overrides per workflow
     "iterate": {},                               # overrides of settings.yaml 'iterate'
+    "auto_review": True,                         # Qwen comments on each finished batch of renders
 }
 
 
@@ -57,24 +59,60 @@ class Harness:
         self.registry = Registry(s.workflows_root, s.preferred_workflows)
         self.clients = {n: ComfyClient(c["url"], n) for n, c in s.servers.items()}
         self.object_info: dict[str, dict] = {}
-        self.runner = Runner(self.registry, self.clients, self.object_info, s.comfy_dir)
+        self.runner = Runner(self.registry, self.clients, self.object_info, s.comfy_dir,
+                             {n: c.get("param_overrides") or {} for n, c in s.servers.items()})
         self.llm = self._make_llm()
+        self.review_hook: Callable[[dict], None] | None = None   # set by the server: Director.queue_review
         self.project: Project | None = None
         self.queue: JobQueue | None = None
         self.picks: dict[int, tuple[asyncio.Event, list]] = {}    # job id -> (event, [chosen render id])
         self.krea_on_video: list[str] = ["video server not checked yet"]   # problems running Krea there
         g = s.gpu_sharing
+        self.extra = [n for n, c in s.servers.items() if c.get("role") == "extra"]
+        self.krea_on_extra: dict[str, list[str]] = {n: ["not checked yet"] for n in self.extra}
+        self.minimax_on_extra: dict[str, list[str]] = {n: ["not checked yet"] for n in self.extra}
+        self.power = PowerBudget(lambda: {**(s.raw.get("power") or {}), **(load_state(s.projects_root).get("power") or {})},
+                                 mark=lambda capped: save_state(s.projects_root, power_capped=True if capped else None),
+                                 marked=lambda: bool(load_state(s.projects_root).get("power_capped")))
+        self._power_task: asyncio.Task | None = None
+        self._power_retry = 0.0
         self.pool = GpuPool(free=lambda name: self.clients[name].free(),
                             can_borrow=self._can_borrow_video,
                             backlog=lambda: self.queue.pending("image") if self.queue else 0,
                             min_backlog=self._borrow_threshold,
                             queued=lambda: self.queue.queues["image"].qsize() if self.queue else 0,
                             est={k: float(v) for k, v in (g.get("est_seconds") or {}).items()},
-                            on_change=lambda: bus.publish("servers"))
+                            on_change=lambda: bus.publish("servers"),
+                            extra=self.extra, usable=self._extra_usable,
+                            video_extra=[n for n in self.extra if s.servers[n].get("video")],
+                            video_usable=lambda n: self._extra_usable(n) and not self.minimax_on_extra.get(n),
+                            power_ok=lambda: not self.power.enabled() or self.power.capped,
+                            request_power=self._request_power, on_busy=self.power.busy_changed)
+
+    def _extra_usable(self, name: str) -> bool:
+        """An extra GPU takes images when it's up, runs Krea, and its LLM condition holds
+        (the 4090 only while Qwen runs on another machine)."""
+        need = self.settings.servers[name].get("requires_llm")
+        return (name in self.object_info and not self.krea_on_extra.get(name)
+                and (not need or self.settings.llm["backend"] == need))
+
+    def _request_power(self):
+        """The pool wants a third GPU: cap the limits once (retry at most every 60 s)."""
+        if (self._power_task and not self._power_task.done()) or time.monotonic() < self._power_retry:
+            return
+
+        async def cap():
+            if await self.power.allow_third():
+                self.pool.power_changed()
+            else:
+                self._power_retry = time.monotonic() + 60
+                bus.publish("servers")
+        self._power_task = asyncio.get_running_loop().create_task(cap())
 
     def _make_llm(self) -> LLM:
         c = self.settings.llm
-        return LLM(c["base_url"], c["model"], c.get("reasoning_effort", "low"))
+        return LLM(c["base_url"], c["model"], c.get("reasoning_effort", "low"),
+                   thinking_control=c.get("thinking_control") or "reasoning_effort", efforts=c.get("efforts"))
 
     def llm_jobs(self) -> int:
         """Image and video jobs queued or running: they call the LLM."""
@@ -131,6 +169,11 @@ class Harness:
             if name in status:
                 status[name]["loaded"] = self.pool.loaded.get(name)
         c = self.settings.llm
+        for n in self.extra:
+            need = self.settings.servers[n].get("requires_llm")
+            if n in status:
+                status[n]["needs_llm"] = need if need and c["backend"] != need else None
+                status[n]["extra"] = True
         status["llm"] = {"url": self.llm.base, "up": await self.llm.alive(), "model": self.llm.model,
                          "backend": c["backend"], "remote": c["backend"] == "remote"}
         return status
@@ -145,6 +188,14 @@ class Harness:
             return
         oi = self.object_info.get("video")
         self.krea_on_video = ["video server is down"] if oi is None else wv.problems_on(oi)
+        for n in self.extra:
+            oi = self.object_info.get(n)
+            self.krea_on_extra[n] = [f"{n} server is down"] if oi is None else wv.problems_on(oi)
+            try:
+                vv = self.registry.get(VIDEO_WF)
+                self.minimax_on_extra[n] = [f"{n} server is down"] if oi is None else vv.problems_on(oi)
+            except Exception as e:
+                self.minimax_on_extra[n] = [str(e)]
 
     def workflows_status(self) -> list[dict]:
         out = []
@@ -180,8 +231,12 @@ class Harness:
         return self.project
 
     def _start_queue(self):
-        width = max(1, int(self.settings.gpu_sharing.get("image_jobs_in_flight", 3)))
-        self.queue = JobQueue(self.project, {"image": width, "video": 1, "local": 1})
+        gs = self.settings.gpu_sharing
+        width = max(1, int(gs.get("image_jobs_in_flight", 3)))
+        # Shot jobs hold the 5090 only to render, so several run at once: one renders while
+        # the next writes its prompt and the last one's previews are judged (video_slot orders them).
+        shots = max(1, int(gs.get("shot_jobs_in_flight", 3)))
+        self.queue = JobQueue(self.project, {"image": width, "video": shots, "local": 1})
         self.queue.start()
 
     async def close_project(self):
@@ -241,6 +296,14 @@ class Harness:
         with self.p().session() as s:
             s.merge(m.Meta(key="settings", value=json.dumps(cfg)))
         bus.publish("project_settings", settings=cfg)
+
+    def auto_review(self) -> bool:
+        return bool(self.project and self.project_settings().get("auto_review", True))
+
+    def _finished(self, item: dict):
+        """A render finished: hand it to the director's review queue (if reviews are on)."""
+        if self.review_hook and self.auto_review():
+            self.review_hook(item)
 
     def iterate_cfg(self) -> dict:
         return {**self.settings.iterate, **self.project_settings().get("iterate", {})}
@@ -560,6 +623,7 @@ class Harness:
             note += f" - used in {len(in_use)} shot(s): choose which switch to it in the References tab"
         self.chat_event(note, [{"type": "ref_version", "id": best[1], "ref_id": ref_id, "file_id": fid,
                                 "label": f"{name} v?"}])
+        self._finished({"type": "ref_version", "id": best[1]})
         return result
 
     def apply_ref_version(self, ref_id: int, version_id: int, shot_ids: list[int] | None) -> list[int]:
@@ -718,6 +782,52 @@ class Harness:
         ev[1].append(render_id)
         ev[0].set()
 
+    async def _render_previews(self, ctx: JobCtx, wv, shot_id: int, n: int, base: dict, mode: str, pics: list[Path],
+                               prompt: str, slots: list[dict], ihash: str, rnd: int) -> list[tuple[int, dict, Any]]:
+        """Stage-1 previews for a seed hunt, split across the 5090 and a free extra video GPU
+        (the 4090) when there is one. Call inside pool.video_slot()."""
+        main = wv.manifest["server"]
+        proj = self.p()
+        async with self.pool.extra_video_slot(want=n > 1) as extra:
+            servers = [main] + ([extra] if extra else [])
+
+            async def interrupt_all():
+                for sv in servers:
+                    await self.clients[sv].interrupt()
+            self.queue.on_cancel[ctx.job_id] = interrupt_all
+            todo, got = list(range(n)), {}
+
+            async def worker(sv: str):
+                while todo:
+                    ctx.check()
+                    i = todo.pop(0)
+                    params = wv.resolve_params({k: v for k, v in base.items() if k != "seed"})
+                    at = 0.05 + 0.8 * len(got) / n
+                    ctx.progress(at, f"preview {i + 1}/{n} (seed {params['seed']}) on the {self.gpu_label(sv)}"
+                                 + (f", round {rnd + 1}" if rnd else ""))
+                    tag = f"shot{shot_id}_p{int(time.time())}_{i}"
+                    try:
+                        res = await self.runner.render(wv, "stage1", params, mode=mode, pictures=pics,
+                                                       dest_dir=proj.media("previews"), tag=tag, server=sv,
+                                                       on_progress=_comfy_progress(ctx, at, 0.8 / n) if len(servers) == 1 else None)
+                    except WorkflowError as e:
+                        raise HarnessError(f"shot {shot_id}: {e}")
+                    used = {**params, "_gpu": self.gpu_label(sv)}
+                    if self.runner.overrides.get(sv, {}).get(wv.id):          # what that GPU really ran with
+                        used["_gpu_overrides"] = self.runner.overrides[sv][wv.id]
+                    rid = self._save_render(shot_id, "preview", wv.key, mode, prompt, used, slots, res, ihash=ihash)
+                    got[i] = (rid, params, res)
+                    bus.publish("render", id=rid, shot_id=shot_id, stage="preview")
+            try:
+                async with asyncio.TaskGroup() as tg:
+                    for sv in servers:
+                        tg.create_task(worker(sv))
+            except BaseExceptionGroup as eg:
+                raise eg.exceptions[0]
+            finally:      # other shot jobs render next: a cancel here must not interrupt theirs
+                self.queue.on_cancel.pop(ctx.job_id, None)
+        return [got[i] for i in sorted(got)]
+
     async def _shot_job(self, ctx: JobCtx, shot_id: int, rewrite: bool, change: str | None,
                         seeds: int | None, enhance: bool = True) -> dict:
         proj = self.p()
@@ -746,16 +856,17 @@ class Harness:
         duration = shot_d["duration_s"]
         bible = self.bible_text()
         prev_clip = self._previous_clip_note(shot_id)
+        story = self._story_note(shot_id)
         prompt = shot_d["prompt"]
         rounds = 1 + (int(it.get("max_video_iterations", 0)) if it.get("auto", True) and enhance else 0)
         critique_txt = None
         picked_id = None
         accept = float(it.get("accept_score", 7))
         versions = [x["version_id"] for x in slots]
-        # Hold the 5090 for the whole MiniMax section (previews, pick, review rounds): no image
-        # borrows it meanwhile, and Krea is emptied out of it first if it was there.
-        # The upscale (stage 2) happens at the final cut.
-        async with self.pool.video_slot():
+        # The 5090 is held only while previews render; writing and judging happen outside it so
+        # the next shot can render meanwhile. video_reserve keeps Krea from borrowing it between
+        # renders. The upscale (stage 2) happens at the final cut.
+        async with self.pool.video_reserve():
             for rnd in range(rounds):
                 ctx.check()
                 if not prompt or rewrite or change or critique_txt:
@@ -764,7 +875,7 @@ class Harness:
                         self.llm, bible=bible, shot=shot_d, mode=mode, duration=duration, slots=slots,
                         style=styles.get(pset.get("krea_style")),
                         header=wv.prompt_header(mode, duration), previous_clip=prev_clip,
-                        previous_prompt=prompt or None, critique=critique_txt, change=change)
+                        previous_prompt=prompt or None, critique=critique_txt, change=change, story=story)
                     change, rewrite = None, False
                     with proj.session() as s:
                         sh = s.get(m.Shot, shot_id)
@@ -778,23 +889,11 @@ class Harness:
                         "prompt": prompt, "duration_s": duration, "aspect_ratio": pset["video_aspect"]}
                 n = int(seeds or base.get("preview_seeds") or wv.params["preview_seeds"]["default"])
                 more = rnd < rounds - 1
-                previews: list[tuple[int, dict, Any]] = []
-                self.queue.on_cancel[ctx.job_id] = self.clients[wv.manifest["server"]].interrupt
-                for i in range(n):
-                    ctx.check()
-                    params = wv.resolve_params({k: v for k, v in base.items() if k != "seed"})
-                    ctx.progress(0.05 + 0.8 * i / n, f"preview {i + 1}/{n} (seed {params['seed']})"
-                                 + (f", round {rnd + 1}" if rnd else ""))
-                    tag = f"shot{shot_id}_p{int(time.time())}_{i}"
-                    try:
-                        res = await self.runner.render(wv, "stage1", params, mode=mode, pictures=pics,
-                                                       dest_dir=proj.media("previews"), tag=tag,
-                                                       on_progress=_comfy_progress(ctx, 0.05 + 0.8 * i / n, 0.8 / n))
-                    except WorkflowError as e:
-                        raise HarnessError(f"shot {shot_id}: {e}")
-                    rid = self._save_render(shot_id, "preview", wv.key, mode, prompt, params, slots, res, ihash=ihash)
-                    previews.append((rid, params, res))
-                    bus.publish("render", id=rid, shot_id=shot_id, stage="preview")
+                if self.pool.video_taken():
+                    ctx.progress(0.03, f"waiting for the {self.gpu_label(self.pool.V)}")
+                async with self.pool.video_slot():
+                    previews = await self._render_previews(ctx, wv, shot_id, n, base, mode, pics, prompt, slots,
+                                                           ihash, rnd)
                 # --- seed hunt: the critic picks and scores (a lone preview is scored only if
                 # a review round may follow); the user may override the pick
                 pick_idx, crit = 0, {}
@@ -806,7 +905,7 @@ class Harness:
                         parts += ([{"type": "text", "text": f"Candidate {k}:"}] if n > 1 else []) + vp
                     try:
                         crit = await roles.critique(self.llm, intent=shot_d["description"], prompt=prompt,
-                                                    media=parts, candidates=n if n > 1 else 0)
+                                                    media=parts, candidates=n if n > 1 else 0, story=story)
                         pick_idx = max(0, min(n - 1, int(crit.get("pick", 1)) - 1))
                     except Exception as e:
                         log.warning("critic failed: %s", e)
@@ -835,6 +934,7 @@ class Harness:
                 critique_txt = crit.get("fix") or "; ".join(crit.get("issues", [])) or "the critic scored it low"
                 self.chat_event(f"Shot '{shot_d['title']}': critic scored {score:.0f}/10 (below {accept:g}), "
                                 "rewriting the prompt and running another seed hunt", [])
+        self._finished({"type": "render", "id": picked_id})
         return {"shot_id": shot_id, "final_render_id": picked_id}
 
     async def _upscale(self, ctx: JobCtx, preview_id: int, start: float, span: float) -> int:
@@ -873,7 +973,8 @@ class Harness:
                      "file_id": s.get(m.Render, rid).file_id, "picked": k == pick_idx, "label": f"preview {k + 1}"}
                     for k, (rid, _, _) in enumerate(previews)]
         why = crit.get("pick_reason", "")
-        who = "Qwen picks" if crit else "Defaulted to (critic unavailable)"
+        who = ("Defaulted to (critic unavailable)" if not crit else
+               "Defaulted to (Qwen gave no pick)" if crit.get("pick_defaulted") else "Qwen picks")
         self.chat_event(f"Seed hunt: {who} preview {pick_idx + 1}" + (f" - {why}" if why else "")
                         + (f". Upscaling in {wait_s:.0f}s unless you pick another." if wait_s > 0
                            else ". Pick one to upscale."), atts)
@@ -927,6 +1028,16 @@ class Harness:
                 return None
             return f"shot '{prev.title}': {prev.description[:400]}"
 
+    def _story_note(self, shot_id: int, max_chars: int = 4000) -> str | None:
+        """Every shot in order, this one marked: the writer and critic must not get ahead of the plot."""
+        with self.p().session() as s:
+            shots = s.exec(select(m.Shot).order_by(m.Shot.order)).all()
+            if len(shots) < 2:
+                return None
+            per = max(120, max_chars // len(shots))
+            return "\n".join(f"{k}. {sh.title}: {sh.description[:per]}" + ("  <- THIS SHOT" if sh.id == shot_id else "")
+                             for k, sh in enumerate(shots, 1))
+
     # ------------------------------------------------------------ final cut
     def final_cut(self, name: str | None = None, loudnorm: bool = True, upscale: bool = True) -> int:
         """upscale=False joins the timeline previews as they are (a quick watch-through)."""
@@ -957,8 +1068,22 @@ class Harness:
                 out.append(d)
         return out
 
+    async def _wait_for_earlier_shots(self, ctx: JobCtx):
+        """Shot jobs run several at once now, so the lane order no longer makes a final cut
+        wait for the shots queued before it."""
+        while True:
+            ctx.check()
+            with self.p().session() as s:
+                n = len(s.exec(select(m.Job).where(m.Job.kind == "shot", m.Job.id < ctx.job_id,
+                                                   m.Job.state.in_(["queued", "running"]))).all())
+            if not n:
+                return
+            ctx.progress(0.0, f"waiting for {n} shot{'s' if n > 1 else ''} to finish")
+            await asyncio.sleep(2)
+
     async def _final_cut_job(self, ctx: JobCtx, name: str | None, loudnorm: bool, upscale: bool = True) -> dict:
         proj = self.p()
+        await self._wait_for_earlier_shots(ctx)
         src = self.cut_sources()
         if not src:
             raise HarnessError("no shots have a clip in the timeline yet")

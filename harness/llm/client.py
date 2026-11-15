@@ -23,6 +23,12 @@ class LLMError(Exception):
     pass
 
 
+def role_effort(llm: Any, role: str) -> str | None:
+    """settings `llm.efforts[role]`, or None for the client default. Test doubles may lack it."""
+    get = getattr(llm, "effort_for", None)
+    return get(role) if get else None
+
+
 @dataclass
 class ToolCall:
     id: str
@@ -57,13 +63,23 @@ class Reply:
 
 class LLM:
     def __init__(self, base_url: str, model: str, effort: str | None = "low", timeout: float = 900,
-                 stall_check_s: float = 60):
+                 stall_check_s: float = 60, thinking_control: str = "reasoning_effort",
+                 efforts: dict[str, str] | None = None):
+        """thinking_control: how effort reaches the server. "reasoning_effort" (Ninfer) sends it
+        as is; "enable_thinking" (llama.cpp, which ignores reasoning_effort) can only switch
+        thinking on or off, so any effort but "none" means on. `efforts` maps a role to its effort."""
         self.base = base_url.rstrip("/")
         self.model = model
         self.effort = effort
+        self.thinking_control = thinking_control
+        self.efforts = dict(efforts or {})
         self.stall_check_s = stall_check_s       # silence before checking the server still answers
         self.http = httpx.AsyncClient(base_url=self.base, timeout=httpx.Timeout(timeout, connect=5))
         self._context_window: int | None = None
+
+    def effort_for(self, role: str) -> str | None:
+        """The configured effort for a role (settings `llm.efforts`), else the client default."""
+        return self.efforts.get(role) or self.effort
 
     async def close(self):
         await self.http.aclose()
@@ -139,7 +155,9 @@ class LLM:
         body: dict[str, Any] = {"model": self.model, "messages": messages, "stream": True,
                                 "max_tokens": max_tokens, "stream_options": {"include_usage": True}}
         eff = effort if effort is not None else self.effort
-        if eff:
+        if self.thinking_control == "enable_thinking":
+            body["chat_template_kwargs"] = {"enable_thinking": (eff or "none") != "none"}
+        elif eff:
             body["reasoning_effort"] = eff
         if tools:
             body["tools"] = tools
@@ -204,9 +222,9 @@ class LLM:
 
     async def _watch(self, aw):
         """Await one step of a reply. A server that falls silent may just be busy (one slot,
-        long prompts queue), so every `stall_check_s` of silence ask whether it still
-        answers; two failed checks in a row (asleep, offline) end the call at once instead
-        of after the 900 s read timeout."""
+        long prompts queue), so every `stall_check_s` of silence check that its machine is
+        still there; three failed checks in a row (asleep, offline) end the call at once
+        instead of after the 900 s read timeout."""
         task = asyncio.ensure_future(aw)
         misses = 0
         try:
@@ -215,7 +233,7 @@ class LLM:
                 if done:
                     return task.result()
                 misses = 0 if await self._reachable() else misses + 1
-                if misses >= 2:
+                if misses >= 3:
                     raise LLMError(f"{self.base} stopped answering (asleep or offline?); no reply for "
                                    f"over {self.stall_check_s:g} s")
         finally:
@@ -223,11 +241,15 @@ class LLM:
                 task.cancel()
 
     async def _reachable(self) -> bool:
-        """Any HTTP answer counts: a busy server may be slow but is still there."""
+        """Does the machine still accept a TCP connection? Not an HTTP request: a busy
+        llama.cpp (one slot, queued prompts) stops answering those, /health included,
+        while a sleeping or offline machine doesn't accept connections at all."""
+        url = httpx.URL(self.base)
         try:
-            await self.http.get("/health", timeout=httpx.Timeout(10, connect=5))
+            _, w = await asyncio.wait_for(asyncio.open_connection(url.host, url.port or 80), 5)
+            w.close()
             return True
-        except httpx.HTTPError:
+        except (OSError, asyncio.TimeoutError):
             return False
 
     async def json_call(self, messages: list[dict], *, effort: str | None = None,

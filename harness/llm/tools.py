@@ -76,6 +76,8 @@ TOOLS = [
 
 _SHARED = {t["function"]["name"]: t for t in TOOLS}
 RENDER_NOTE = "You won't be told when it finishes. Tell the user it's rendering and end your turn; don't promise to check it."
+REVIEW_NOTE = ("When it finishes you'll be shown it and asked for a short comment. Tell the user it's rendering "
+               "and end your turn; don't call job_status to wait for it.")
 IMAGE_TOOL_NAMES = {"search_references", "get_reference", "create_reference", "revise_reference",
                     "make_variations", "view", "job_status", "ask_user"}
 
@@ -171,13 +173,16 @@ class ToolBox:
     def t_create_reference(self, name, kind, description, tags=None, reuse_checked=False, aspect_ratio=None):
         if self.image_only:
             ref_id, job = self.h.create_reference(name, kind, description, tags, aspect=aspect_ratio)
-            return {"ref_id": ref_id, "job_id": job, "status": "rendering", "note": RENDER_NOTE}
+            return {"ref_id": ref_id, "job_id": job, "status": "rendering", "note": self._note()}
         if not reuse_checked:
             hits = self.h.search_references(f"{name} {description}", kind)
             return {"not_created": True, "reason": "check for reusable references first",
                     "candidates": [{k: r[k] for k in ("ref_id", "name", "kind", "caption")} for r in hits]}
         ref_id, job = self.h.create_reference(name, kind, description, tags)
         return {"ref_id": ref_id, "job_id": job, "status": "rendering - it can be assigned to shots once it finishes"}
+
+    def _note(self) -> str:
+        return REVIEW_NOTE if self.h.auto_review() else RENDER_NOTE
 
     def _busy_render(self, ref_id) -> dict | None:
         j = self.h.active_ref_render(ref_id)
@@ -195,7 +200,7 @@ class ToolBox:
             imp = deps.ref_impact(s, ref_id)
         out = {"job_id": job, "status": "rendering a new version"}
         if self.image_only:
-            out["note"] = RENDER_NOTE
+            out["note"] = self._note()
         if imp.shots:
             out["warning"] = (f"used in {len(imp.shots)} shot(s) ({imp.rendered_count} with finished clips). "
                               "The user will choose which shots switch to the new version.")
@@ -206,7 +211,7 @@ class ToolBox:
         if busy:
             return busy
         return {"job_ids": self.h.make_variations(ref_id, count), "status": "rendering; each result is a new version",
-                "note": RENDER_NOTE}
+                "note": self._note()}
 
     # ---------------------------------------------------------------- shots
     def t_list_shots(self):

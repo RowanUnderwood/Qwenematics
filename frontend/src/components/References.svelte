@@ -1,6 +1,6 @@
 <script>
   import { api } from '../lib/api.js'
-  import { app, guard, toast, pin, load, imageOnly } from '../lib/state.svelte.js'
+  import { app, guard, toast, pin, load, imageOnly, useVersion } from '../lib/state.svelte.js'
   import Media from './Media.svelte'
   import StylePicker from './StylePicker.svelte'
 
@@ -51,11 +51,7 @@
     editing = null
     toast(r.used_in_shots.length ? 'New version queued - when it is ready you choose which shots switch to it' : 'New version queued')
   }
-  async function setCurrent(r, v) {
-    if (r.used_in_shots.length) {
-      app.impact = { ref_id: r.ref_id, version_id: v.id, shots: (await api.get(`/api/references/${r.ref_id}/impact`)).shots }
-    } else await guard(() => api.post(`/api/references/${r.ref_id}/current/${v.id}`))
-  }
+  const setCurrent = (r, v) => useVersion(r, v.id)
   async function variations(r) {
     const ok = await guard(() => api.post(`/api/references/${r.ref_id}/variations`, { count: varCount }))
     if (ok) toast(`${ok.job_ids.length} variation(s) queued. Each arrives as a new version; press "use" on the one you want.`)

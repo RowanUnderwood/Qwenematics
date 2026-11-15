@@ -16,6 +16,7 @@ All launchers set `CUDA_DEVICE_ORDER=PCI_BUS_ID`, so device 0 = 5090, 1 = 4090, 
 | ComfyUI image (Krea) | 8190 | 3090 | `launchers/comfy_image_3090.bat` |
 | ComfyUI video (MiniMax) | 8189 | 5090 | `launchers/comfy_video_5090.bat` |
 | Ninfer (Qwen) | 1235 | 4090 | `H:/Ninfer Qwen/launch-ninfer-4090.bat`; stop with `stop-ninfer-4090.bat` |
+| ComfyUI extra (Krea) | 8191 | 4090 | `launchers/comfy_4090.bat`; only while Qwen is Remote (Ninfer needs the 4090). No sage |
 | Remote Qwen (optional) | 192.168.2.74:8080 | other PC | llama.cpp, `qwen36-genesis-hermes`; picked in Settings → Qwen (LLM) |
 | Stability Matrix ComfyUI | 8188 | 5090 | The user's own. **Never stop it or write to it.** |
 
@@ -48,7 +49,7 @@ Prompt files and `prompts/knowledge/*` are cached (`lru_cache`), so editing them
 
 `server.py` (routes, websocket `/ws`) → `core.Harness` (domain logic, jobs) → `comfy/` (manifest registry, runner, client) + `llm/` (Ninfer client, `agent.Director` tool loop, `roles` for the writers, critic and captioner, `tools` for the director's tool schemas and handlers) + `db/` (one SQLite DB per project, `deps` for staleness, impact and delete plans).
 
-- **Job queue:** lanes `image` (several jobs at once), `video` and `local` (one each). Each job runs as its own task, so cancelling also stops a job that is only waiting.
+- **Job queue:** lanes `image` and `video` (several jobs at once: `image_jobs_in_flight`, `shot_jobs_in_flight`) and `local` (one). Each job runs as its own task, so cancelling also stops a job that is only waiting.
 - **Events:** `events.bus` → websocket → `frontend/src/lib/state.svelte.js` `wire()`.
 
 ## Conventions and gotchas
@@ -71,7 +72,8 @@ Prompt files and `prompts/knowledge/*` are cached (`lru_cache`), so editing them
 - **Event bus:** `bus.publish(event, **data)` rejects a `kind` key, because the websocket message uses `kind` for the event name. Use `job_kind=`, `stream=` and so on.
 - **LLM backend:** `Settings.llm` is the *active* profile: `settings.yaml` `llm`, or its `remote` block overlaid when the state file's `llm.backend` is remote (no launcher/stopper; `media_mode: frames`, because that llama.cpp rejects `video_url`). `Harness.set_llm` swaps the client; `PUT /api/llm` refuses while Qwen or image/video jobs are busy. Send clips through `media.clip_parts`, never `video_part` directly.
 - **Ninfer calls:**
-  - `reasoning_effort` is none, low, medium or xhigh.
+  - `reasoning_effort` is none, low, medium or xhigh. Each role's effort comes from `llm.efforts` (`role_effort`).
+  - The remote llama.cpp ignores `reasoning_effort`; its profile has `thinking_control: enable_thinking`, so the client sends `chat_template_kwargs.enable_thinking` (any effort but none = on). `tools/bench_efforts.py` checks each role still works with thinking off.
   - Reasoning tokens count against `max_tokens`, so keep generous limits on writer and critic calls or outputs get cut off.
   - Video goes as a `video_url` data URI of a small proxy (`llm/media.py`).
 - **Krea styles:**
@@ -87,11 +89,15 @@ Prompt files and `prompts/knowledge/*` are cached (`lru_cache`), so editing them
 - **Change requests on images:**
   - `_ref_job` passes `change` to `roles.critique`. A result with `change_visible: false` is capped at `MISSING_CHANGE_SCORE`, so the job retries instead of passing on the original description.
   - An accepted change is appended to `Reference.description` as "Later change (overrides the above)", so later writers and critics don't undo it.
-  - Qwen isn't woken when a render finishes; it only runs on a user message.
+  - **Auto-review** (project setting `auto_review`, default on): `Harness._finished` queues each finished render, and `Director._review_when_quiet` posts one comment per batch (role `review`, **no tools**, so a review can't start renders). A user message drops pending reviews.
 - **GPU pool (`harness/jobs/gpu_pool.py`):**
   - Krea renders go through `pool.image_slot()`, which yields the server name for `runner.render(server=...)`. The 5090 is borrowed while video is idle: from `min_backlog` jobs in a full project, from one in an image-only project (`Harness._borrow_threshold`). The 3090 joins in once the backlog would keep the 5090 busy for longer than one 3090 render.
-  - `_shot_job` wraps its whole MiniMax section in `pool.video_slot()` (video first; Krea is emptied out first).
+  - Shot jobs are pipelined: `_shot_job` holds `pool.video_slot()` (first come, first served; Krea is emptied out first) only around `_render_previews`, so the next shot writes its prompt and the last one is judged while the 5090 renders. `pool.video_reserve()` spans the whole job so Krea can't borrow the 5090 between renders.
+  - A job's `on_cancel` hook (ComfyUI interrupt) must exist only while it holds the GPU, or cancelling it interrupts another shot's render.
+  - `_final_cut_job` waits for shot jobs queued before it; the lane order no longer guarantees that.
   - Never call `runner.render` for Krea outside the pool, or both models can land on the 5090 (21 + 28.5 GB > 32 GB).
+  - Extra servers (`role: extra`, e.g. `gpu4090`) take Krea images by the earliest-finish rule (`_dispatch_n`); `Harness._extra_usable` gates them (up, Krea checks pass, `requires_llm` holds). Video stays on the 5090.
+  - **Power:** a third busy GPU (image or video) needs `power_ok()`. `harness/power.py` `PowerBudget` caps all cards through the SYSTEM task `QwenematicsGpuPower` first, and restores stock 20 s after fewer than three are busy. Without the helper, at most two GPUs render. Only caps this app set (state file `power_capped`) are ever restored; other apps on this machine use the same GPUs.
   - Use `wv.problems_on(oi)` to check a workflow against another server; `check_against_server` overwrites `wv.problems`.
   - The image lane runs `image_jobs_in_flight` jobs at once, so job code must be safe to run concurrently.
 - **Director context:**
@@ -110,4 +116,4 @@ Prompt files and `prompts/knowledge/*` are cached (`lru_cache`), so editing them
 A real end-to-end test needs all three services up.
 - Use a throwaway project, then delete it through `DELETE /api/project` and reopen the project the user had open (`/api/status` shows it).
 - Never test in or modify the user's own projects.
-- Rough timings: a Krea image takes about 35 s on the 3090. A 15 s MiniMax preview takes about 2.5 min per seed on the 5090.
+- Rough timings (tools/bench_4090.py, capped 450/350/280 W): a Krea image takes ~33 s on the 3090, ~11 s on the 5090, ~18 s on the 4090. A 15 s MiniMax stage-1 preview takes ~60 s on the 5090 and ~71 s on the 4090 (int4 text encoder, 23 GB peak).

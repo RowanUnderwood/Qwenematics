@@ -12,6 +12,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from typing import Any
 
 from sqlmodel import select
@@ -20,6 +21,7 @@ from ..db import deps
 from ..db import models as m
 from ..events import bus
 from . import media, roles
+from .client import role_effort
 from .tools import ToolBox, tools_for
 
 log = logging.getLogger(__name__)
@@ -45,11 +47,23 @@ def _short_args(arguments: str) -> str:
                        for k, v in args.items()})
 
 
+REVIEW_MAX_ITEMS = 6
+REVIEW_QUIET_S = 300          # with renders still running, review what's done after this long with nothing new
+REVIEW_NOTE = ("[Harness, not the user] These renders just finished: {labels}. Look at them and tell the user in "
+               "1-3 sentences what works and, at most, one suggestion. You can't render now; the user replies if "
+               "they want a change.")
+AUTO_REVIEW_RULE = ("Auto-review is on: when renders finish, the harness shows them to you and asks for a short "
+                    "comment, so don't wait for them yourself.")
+
+
 class Director:
     def __init__(self, harness):
         self.h = harness
         self.busy = False
         self._task: asyncio.Task | None = None
+        self.review_pending: list[dict] = []     # finished renders waiting for one batch comment
+        self._review_last = 0.0
+        self._review_loop: asyncio.Task | None = None
 
     # ---------------------------------------------------------------- state
     def project_state(self) -> str:
@@ -95,7 +109,8 @@ class Director:
 
     def _system(self) -> str:
         name = "director_image.md" if self.h.image_only() else "director.md"
-        return roles.prompt_file(name) + "\n\n# PROJECT STATE\n" + self.project_state()
+        rule = f"\n\n{AUTO_REVIEW_RULE}" if self.h.auto_review() else ""
+        return roles.prompt_file(name) + rule + "\n\n# PROJECT STATE\n" + self.project_state()
 
     # ---------------------------------------------------------------- media
     def media_parts(self, items: list[dict | str]) -> tuple[list[dict], list[str]]:
@@ -159,6 +174,11 @@ class Director:
             elif r.role == "user":
                 labels = " ".join(a.get("label", "") for a in r.attachments)
                 msgs.append({"role": "user", "content": (r.content + (f"\n{labels}" if labels else "")).strip()})
+            elif r.role == "review":
+                labels = "; ".join(a.get("label", "") for a in r.attachments)
+                msgs.append({"role": "user", "content": f"[Harness: renders finished: {labels}. Comment briefly.]"})
+                if r.content:
+                    msgs.append({"role": "assistant", "content": r.content})
             elif r.role == "assistant":
                 if r.id in keep_calls:
                     for i, t in enumerate(r.tool_calls):
@@ -202,6 +222,7 @@ class Director:
             raise RuntimeError("Qwen is still answering the previous message")
         self.busy = True
         self._task = asyncio.current_task()
+        self.review_pending.clear()             # the user spoke first: they've seen the results
         try:
             return await self._turn(text, attachments or [])
         finally:
@@ -213,6 +234,60 @@ class Director:
             self._task.cancel()
             return True
         return False
+
+    # ---------------------------------------------------------------- reviews
+    def queue_review(self, item: dict):
+        """A render finished. Batch it: one comment once nothing else is rendering (or after
+        REVIEW_QUIET_S with nothing new), never while a turn runs."""
+        self.review_pending.append({**item, "_project": str(self.h.project.root) if self.h.project else ""})
+        self._review_last = time.monotonic()
+        if not self._review_loop or self._review_loop.done():
+            self._review_loop = asyncio.create_task(self._review_when_quiet(), name="director-review")
+
+    async def _review_when_quiet(self):
+        while self.review_pending:
+            await asyncio.sleep(1)
+            here = str(self.h.project.root) if self.h.project else None
+            self.review_pending = [i for i in self.review_pending if i["_project"] == here]   # another project opened
+            if self.busy or not self.review_pending:
+                continue
+            quiet = time.monotonic() - self._review_last
+            if (self.h.llm_jobs() == 0 and quiet >= 2) or quiet >= REVIEW_QUIET_S:
+                batch, self.review_pending = self.review_pending[:REVIEW_MAX_ITEMS], self.review_pending[REVIEW_MAX_ITEMS:]
+                items = [{k: v for k, v in i.items() if k != "_project"} for i in batch]
+                try:
+                    await asyncio.create_task(self.review(items))     # Stop cancels this task, not the loop
+                except asyncio.CancelledError:
+                    if asyncio.current_task().cancelling():
+                        raise
+                except Exception as e:
+                    log.warning("review failed: %s", e)
+                    bus.publish("chat_error", error=f"review: {type(e).__name__}: {e}")
+
+    async def review(self, items: list[dict]) -> str:
+        """Show Qwen finished renders and post its short comment. No tools: a review can't render."""
+        if self.busy:
+            return ""
+        self.busy = True
+        self._task = asyncio.current_task()
+        try:
+            parts, labels = self.media_parts(items)
+            att = [{**a, "label": lb.removeprefix("[attached: ").removesuffix("]")} for a, lb in zip(items, labels)]
+            note = REVIEW_NOTE.format(labels="; ".join(a["label"] for a in att))
+            messages = [{"role": "system", "content": self._system()}, *self.history(),
+                        {"role": "user", "content": parts + [{"type": "text", "text": note}]}]
+
+            async def on_delta(kind, chunk):
+                bus.publish("chat_delta", stream=kind, text=chunk)
+            try:
+                reply = await self.h.llm.chat(messages, effort=role_effort(self.h.llm, "review") or "low", max_tokens=2000, on_delta=on_delta)
+            except asyncio.CancelledError:
+                self._save_reply("(Stopped by you.)", [], role="review", attachments=att)
+                raise
+            text = TOOLS_MARKER.sub("", reply.content).strip()
+            return self._save_reply(text or "(No comment.)", [], role="review", attachments=att)
+        finally:
+            self.busy, self._task = False, None
 
     async def _nudge(self, messages: list[dict], calls: list[dict], on_delta) -> str:
         """Qwen ended its turn with no text (often reasoning ran out of tokens): ask once
@@ -273,7 +348,7 @@ class Director:
     async def _rounds(self, messages: list[dict], tools: list[dict], box: ToolBox, all_calls: list[dict], on_delta) -> str:
         h, final, challenged = self.h, "", False
         for _ in range(MAX_TOOL_ROUNDS):
-            reply = await h.llm.chat(messages, tools=tools, on_delta=on_delta, max_tokens=12000)
+            reply = await h.llm.chat(messages, tools=tools, on_delta=on_delta, max_tokens=12000, effort=role_effort(h.llm, "director"))
             if not reply.tool_calls:
                 final = reply.content.strip()
                 if self._false_claim(final, all_calls):
@@ -319,11 +394,12 @@ class Director:
             final = "(I stopped after many tool calls - tell me how to continue.)"
         return final
 
-    def _save_reply(self, final: str, all_calls: list[dict]) -> str:
+    def _save_reply(self, final: str, all_calls: list[dict], role: str = "assistant",
+                    attachments: list[dict] | None = None) -> str:
         with self.h.p().session() as s:
-            am = m.ChatMessage(role="assistant", content=final, tool_calls=all_calls)
+            am = m.ChatMessage(role=role, content=final, tool_calls=all_calls, attachments=attachments or [])
             s.add(am)
             s.flush()
             aid = am.id
-        bus.publish("chat_message", id=aid, role="assistant", content=final, tool_calls=all_calls)
+        bus.publish("chat_message", id=aid, role=role, content=final, tool_calls=all_calls)
         return final

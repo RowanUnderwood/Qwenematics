@@ -69,8 +69,35 @@
     testing = false
   }
   async function saveLlm() {
-    const r = await guard(() => api.put('/api/llm', { backend: llmForm.backend, remote_url: llmForm.url, remote_model: llmForm.model }))
+    const body = { backend: llmForm.backend, remote_url: llmForm.url, remote_model: llmForm.model }
+    let r
+    try { r = await api.put('/api/llm', body) } catch (e) {
+      const extra = Object.entries(app.status?.servers || {}).find(([, s]) => s.extra && s.up)
+      if (!(llmForm.backend === 'local' && extra && /ComfyUI first/.test(e.message))) return toast(e.message, 'error')
+      if (!confirm(`${e.message}.
+
+Stop the ${extra[0]} ComfyUI now and switch to Local?`)) return
+      if (!(await guard(() => api.post(`/api/servers/${extra[0]}/stop`)))) return
+      r = await guard(() => api.put('/api/llm', body))
+    }
     if (r) { await loadLlm(); toast(`Qwen now uses ${r.active.model} at ${r.active.url}`) }
+  }
+  async function stopServer(name) {
+    if (!confirm(`Stop the ${name} ComfyUI?`)) return
+    const r = await guard(() => api.post(`/api/servers/${name}/stop`))
+    if (r) toast(r.message)
+  }
+
+  let pw = $state(null)                  // /api/power: mode, caps, helper, gpus, message
+  const loadPower = async () => { const r = await guard(() => api.get('/api/power')); if (r) pw = r }
+  loadPower()
+  async function savePower(change) {
+    const r = await guard(() => api.put('/api/power', change))
+    if (r) { pw = r; toast('Power settings saved') }
+  }
+  async function installHelper() {
+    const r = await guard(() => api.post('/api/power/install'))
+    if (r) toast(r.message)
   }
   const yn = (v) => (v === true ? 'ok' : v === false ? 'bad' : '')
 
@@ -124,7 +151,9 @@
       <div class="row card">
         <strong style="width:60px">{name}</strong><span class="badge {s.up ? 'ok' : 'bad'}">{s.up ? 'up' : 'down'}</span>
         <span class="muted grow">{s.url} {s.gpu || ''} {s.error || ''}</span>
-        {#if !s.up && !s.remote}<button onclick={() => launch(name)}>Launch</button>{/if}
+        {#if s.needs_llm}<span class="badge warn">needs Remote Qwen</span>{/if}
+        {#if !s.up && !s.remote && !s.needs_llm}<button onclick={() => launch(name)}>Launch</button>{/if}
+        {#if s.up && s.extra}<button onclick={() => stopServer(name)}>Stop</button>{/if}
       </div>
     {/each}
   {/if}
@@ -149,10 +178,35 @@
       <span class="muted" style="font-size:12px">
         Now: video GPU has {gs.pool.loaded.video || 'nothing known'} loaded{gs.pool.busy.video ? ', busy' : ''};
         image GPU {gs.pool.busy.image ? 'busy' : 'idle'}; {gs.pool.waiting_images} image(s) waiting.
-        Typical seconds per image: image GPU {gs.pool.est_s.image}, video GPU {gs.pool.est_s.video}.
+        Typical seconds per image: {Object.entries(gs.pool.est_s).map(([k, v]) => `${k} ${v}`).join(', ')}.
         {#if gs.krea_on_video_problems.length}<br /><span class="badge bad">can't borrow</span> {gs.krea_on_video_problems[0]}{/if}
       </span>
       <span class="muted" style="font-size:12px">A video render always comes first: it waits only for the image already on the video GPU, which is then emptied (switching back to MiniMax costs ~26 s, so in a full project a single image stays on the image GPU unless Krea is already loaded there; an image-only project always uses the video GPU first). The image GPU joins in from about 4 images. "Reference jobs at once" applies the next time a project is opened.</span>
+    </div>
+  {/if}
+
+  <h2>GPU power</h2>
+  {#if pw}
+    <div class="card col">
+      <div class="row">
+        <label class="f">Power caps
+          <select value={pw.mode} onchange={(e) => savePower({ mode: e.target.value })}>
+            <option value="dynamic">dynamic: only while three GPUs render (recommended)</option>
+            <option value="off">off: never cap (three GPUs may exceed the supply)</option>
+          </select></label>
+        {#each Object.entries(pw.gpus) as [role, g]}
+          <label class="f">{role} cap (W, {Math.ceil(g.min_limit)}-{Math.floor(g.max_limit)})
+            <input type="number" min={Math.ceil(g.min_limit)} max={Math.floor(g.max_limit)} value={pw.caps[role]} style="width:80px"
+                   onchange={(e) => savePower({ caps: { ...pw.caps, [role]: +e.target.value } })} /></label>
+        {/each}
+        <button class="small" onclick={loadPower} title="Refresh">↻</button>
+      </div>
+      <div class="row" style="font-size:12px">
+        <span class="badge {pw.helper ? 'ok' : 'bad'}">helper {pw.helper ? 'installed' : 'not installed'}</span>
+        {#if !pw.helper}<button class="small" onclick={installHelper}>Install helper (one Windows prompt)…</button>{/if}
+        <span class="muted grow">Now: {Object.entries(pw.gpus).map(([r, g]) => `${r} ${Math.round(g.limit)}/${Math.round(g.default_limit)} W (drawing ${Math.round(g.draw)})`).join(' · ')}{pw.message ? ` - ${pw.message}` : ''}</span>
+      </div>
+      <span class="muted" style="font-size:12px">Each GPU runs at its stock limit while at most two render. Before a third starts, all three are capped; they go back to stock 20 s after one finishes. Without the helper, at most two GPUs render at once. Only caps this app set are ever removed.</span>
     </div>
   {/if}
 
@@ -176,6 +230,8 @@
               {#each (app.workflows.find((w) => w.id === 'minimax_h3')?.params.aspect_ratio?.choices || [ps.video_aspect]) as c}<option>{c}</option>{/each}
             </select></label>
         {/if}
+        <label class="f">Qwen comments on finished renders
+          <select bind:value={ps.auto_review}><option value={true}>on</option><option value={false}>off</option></select></label>
         <label class="f">Auto-iterate with the critic
           <select bind:value={ps.iterate.auto}><option value={undefined}>default</option><option value={true}>on</option><option value={false}>off</option></select></label>
         <label class="f">Extra image rounds <input type="number" min="0" max="5" bind:value={ps.iterate.max_image_iterations} style="width:70px" /></label>

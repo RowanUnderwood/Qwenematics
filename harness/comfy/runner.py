@@ -31,8 +31,12 @@ class RenderResult:
 
 class Runner:
     def __init__(self, registry: Registry, clients: dict[str, ComfyClient],
-                 object_info: dict[str, dict], comfy_dir: Path):
+                 object_info: dict[str, dict], comfy_dir: Path,
+                 overrides: dict[str, dict[str, dict]] | None = None):
+        """overrides: server -> workflow id -> params that server needs (e.g. a text
+        encoder its GPU runs natively), applied only when rendering there."""
         self.registry = registry
+        self.overrides = overrides or {}
         self.clients = clients
         self.object_info = object_info
         self.input_dir = comfy_dir / "input"
@@ -50,6 +54,7 @@ class Runner:
         """server overrides the manifest's server (e.g. Krea on a borrowed video GPU)."""
         server = server or wv.manifest["server"]
         client = self.clients[server]
+        params = {**params, **self.overrides.get(server, {}).get(wv.id, {})}
         uploaded: list[Path] = []
         try:
             pic_names = []

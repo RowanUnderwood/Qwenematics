@@ -128,13 +128,13 @@ class _Slow(httpx.AsyncByteStream):
 
 def _stall_llm(pause: float, alive: bool) -> LLM:
     def handler(req: httpx.Request):
-        if req.url.path == "/health":
-            if not alive:
-                raise httpx.ConnectError("asleep")
-            return httpx.Response(200, json={"status": "ok"})
         return httpx.Response(200, stream=_Slow(pause), headers={"content-type": "text/event-stream"})
     c = _mock_llm(handler)
     c.stall_check_s = 0.05
+
+    async def reachable():                    # the TCP check: a busy server still accepts connections
+        return alive
+    c._reachable = reachable
     return c
 
 
@@ -148,6 +148,17 @@ def test_silent_dead_server_fails_fast():
             await c.chat([{"role": "user", "content": "x"}])
         assert asyncio.get_running_loop().time() - t0 < 5
         await c.close()
+    asyncio.run(go())
+
+
+def test_reachable_is_a_tcp_check():
+    async def go():
+        import socket
+        srv = socket.socket(); srv.bind(("127.0.0.1", 0)); srv.listen(1)       # accepts, never answers HTTP
+        port = srv.getsockname()[1]
+        assert await LLM(f"http://127.0.0.1:{port}", "m")._reachable()
+        srv.close()
+        assert not await LLM(f"http://127.0.0.1:{port}", "m")._reachable()
     asyncio.run(go())
 
 
@@ -188,3 +199,35 @@ def test_stop_ends_the_turn_and_saves_a_reply(harness):
         assert last.role == "assistant" and "Stopped" in last.content
         await harness.close_project()
     asyncio.run(go())
+
+
+def test_thinking_control_and_role_efforts(harness):
+    """llama.cpp ignores reasoning_effort, so the remote profile switches thinking via the
+    chat template; Ninfer keeps reasoning_effort. Roles get their own effort from settings."""
+    import json as _json
+    bodies = []
+
+    def handler(req: httpx.Request):
+        bodies.append(_json.loads(req.content))
+        sse = 'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n'
+        return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+
+    async def go():
+        for control in ("enable_thinking", "reasoning_effort"):
+            c = LLM("http://x", "m", "low", thinking_control=control, efforts={"critic": "none"})
+            c.http = httpx.AsyncClient(base_url="http://x", transport=httpx.MockTransport(handler))
+            await c.chat([{"role": "user", "content": "hi"}], effort="none")
+            await c.chat([{"role": "user", "content": "hi"}])
+            await c.chat([{"role": "user", "content": "hi"}], effort=c.effort_for("critic"))
+            assert c.effort_for("h3_writer") == "low"
+            await c.close()
+        remote, local = bodies[:3], bodies[3:]
+        assert [b["chat_template_kwargs"]["enable_thinking"] for b in remote] == [False, True, False]
+        assert all("reasoning_effort" not in b for b in remote)
+        assert [b.get("reasoning_effort") for b in local] == ["none", "low", "none"]
+        assert all("chat_template_kwargs" not in b for b in local)
+    asyncio.run(go())
+    asyncio.run(harness.set_llm(backend="remote"))
+    assert harness.llm.thinking_control == "enable_thinking" and harness.llm.efforts.get("krea_draft") == "none"
+    asyncio.run(harness.set_llm(backend="local"))
+    assert harness.llm.thinking_control == "reasoning_effort"

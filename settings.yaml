@@ -11,6 +11,15 @@ comfy:
       url: http://127.0.0.1:8189
       launcher: launchers/comfy_video_5090.bat
       expect_gpu: "RTX 5090"
+    gpu4090:                     # extra Krea GPU; usable only while Qwen runs remotely (Ninfer needs the 4090)
+      url: http://127.0.0.1:8191
+      launcher: launchers/comfy_4090.bat
+      expect_gpu: "RTX 4090"
+      role: extra
+      requires_llm: remote
+      video: true                # also takes MiniMax previews (parallel seed hunts); measured ~83% of the 5090
+      param_overrides:           # applied only when rendering on this server
+        minimax_h3: {text_encoder: qwen3vl_32b_minimax_h3_int4_convrot.safetensors}   # NVFP4 is Blackwell-only
 
 llm:
   base_url: http://127.0.0.1:1235
@@ -21,12 +30,20 @@ llm:
   proxy_long_edge: 768
   proxy_fps: 2
   reasoning_effort: low          # per-request; none | low | medium | xhigh
+  efforts:                       # per role; overrides reasoning_effort (tools/bench_efforts.py measures them)
+    krea_draft: none             # first Krea draft: a template fill, and the critic catches misses
+    krea_revision: low
+    h3_writer: low
+    critic: low
+    director: low
+    review: low                  # auto-review of finished renders (watches the clip)
   summarize_at: 0.6              # fraction of the context window
   backend: local                 # local (Ninfer, above) | remote; the Settings tab switches it
   remote:                        # llama.cpp on the LAN; GUI edits of url/model override these
     base_url: http://192.168.2.74:8080
     model: qwen36-genesis-hermes
     media_mode: frames           # this server rejects video_url, so clips go as timestamped stills
+    thinking_control: enable_thinking   # llama.cpp ignores reasoning_effort: thinking is only on/off
 
 workflows:
   root: workflows
@@ -43,7 +60,12 @@ gpu_sharing:                     # Krea images on the video GPU (5090) while no 
   image_on_video_gpu: auto       # auto | off
   min_backlog: 2                 # borrow a 5090 that has MiniMax loaded only for this many image jobs in flight (image-only projects: always 1)
   image_jobs_in_flight: 3        # reference jobs running at once (Qwen writes/critiques while GPUs render)
-  est_seconds: {image: 33, video: 11}   # starting guesses per Krea image; refined from real renders
+  est_seconds: {image: 33, video: 11, gpu4090: 18}   # starting guesses per Krea image (measured 2026-11-08); refined live
 # Changes made in the GUI are kept in projects/.harness_state.json and override these.
+
+power:                           # caps so three GPUs can render at once on the 1600 W supply
+  mode: dynamic                  # dynamic: caps only while three GPUs are busy | off
+  caps: {"5090": 450, "4090": 350, "3090": 280}   # watts; clamped to each card's range
+  restore_after_s: 60            # stock limits again after this long with fewer than three busy (gaps between images stay capped)
 
 projects_root: projects

@@ -7,6 +7,7 @@ import logging
 import shutil
 import subprocess
 import tempfile
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,7 @@ from PIL import Image
 from pydantic import BaseModel
 from sqlmodel import select
 
-from . import procs, styles
+from . import power, procs, styles
 from .config import ROOT, load_state, normalize_llm_url, save_state
 from .core import DEFAULT_PROJECT_SETTINGS, Harness, HarnessError
 from .db import deps
@@ -41,6 +42,7 @@ async def lifespan(app: FastAPI):
     global H, D
     H = Harness()
     D = Director(H)
+    H.review_hook = D.queue_review
     async def first_refresh():
         try:
             await H.refresh_servers(full=True)      # ~10 s per ComfyUI: don't hold up the UI
@@ -48,6 +50,7 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             log.warning("server refresh failed: %s", e)
     asyncio.create_task(first_refresh())
+    asyncio.create_task(H.power.startup())         # caps this app left behind (crash, hard kill) come off
     last = _state().get("last_project")
     if last and Path(last, "project.db").is_file():
         try:
@@ -56,6 +59,7 @@ async def lifespan(app: FastAPI):
             log.warning("could not reopen %s: %s", last, e)
     yield
     await H.close_project()
+    await H.power.shutdown()
 
 
 app = FastAPI(title="Qwenematics", lifespan=lifespan)
@@ -115,7 +119,41 @@ async def launch(name: str):
     if not path or not path.exists():
         raise HTTPException(404, f"no launcher for {name}")
     subprocess.Popen(["cmd.exe", "/c", "start", "", str(path)], cwd=str(path.parent))
+    asyncio.create_task(_announce_when_up(name))
     return {"ok": True, "launcher": str(path)}
+
+
+async def _announce_when_up(name: str, timeout: float = 240):
+    """After a launch, nothing else re-checks the server: poll it, then refresh (which also
+    fetches its node info) and tell the UI, instead of showing 'down' until a reload."""
+    client = H.llm if name == "llm" else H.clients.get(name)
+    deadline = time.monotonic() + timeout
+    while client and time.monotonic() < deadline:
+        await asyncio.sleep(3)
+        if await client.alive():
+            try:
+                await H.refresh_servers()
+            except Exception as e:
+                log.warning("refresh after launching %s failed: %s", name, e)
+            bus.publish("servers")
+            return
+
+
+@app.post("/api/servers/{name}/stop")
+async def stop_server(name: str):
+    """Stop one of the harness's own ComfyUI instances (never other ComfyUIs, e.g. Stability Matrix)."""
+    s = H.settings
+    if name not in s.servers:
+        raise HTTPException(404, f"no harness server {name}")
+    for k in ("image", "video"):
+        if H.queue and name == k and H.queue.pending(k):
+            raise HTTPException(409, f"{k} jobs are running on it")
+    if name in H.extra and H.pool.busy.get(name):
+        raise HTTPException(409, "it is rendering")
+    port = httpx.URL(s.servers[name]["url"]).port
+    msg = await asyncio.to_thread(procs.stop_port, port, s.server_launcher(name))
+    bus.publish("servers")
+    return {"ok": True, "message": msg}
 
 
 class ShutdownReq(BaseModel):
@@ -136,6 +174,8 @@ async def shutdown(req: ShutdownReq):
                 for name, cfg in s.servers.items():
                     port = httpx.URL(cfg["url"]).port
                     done.append(await asyncio.to_thread(procs.stop_port, port, s.server_launcher(name)))
+            await H.power.shutdown()
+            done.append(f"power: {H.power.message or 'stock limits'}")
             if req.llm and s.llm.get("stopper"):
                 await asyncio.to_thread(procs.run_bat, Path(s.llm["stopper"]))
                 if s.llm.get("launcher"):
@@ -216,10 +256,57 @@ async def put_llm(body: LlmIn):
         raise HTTPException(400, "backend must be local or remote")
     if D.busy or H.llm_jobs():
         raise HTTPException(409, "Qwen is busy (chat or image/video jobs running); switch when they finish")
+    if body.backend == "local":
+        for n in H.extra:
+            if H.settings.servers[n].get("requires_llm") == "remote" and await H.clients[n].alive():
+                raise HTTPException(409, f"stop the {H.gpu_label(n)} ComfyUI first: Ninfer needs that GPU")
     url = normalize_llm_url(body.remote_url) if body.remote_url else None
     await H.set_llm(backend=body.backend, remote_url=url, remote_model=(body.remote_model or "").strip() or None)
     bus.publish("servers")
     return _llm_view()
+
+
+class PowerIn(BaseModel):
+    mode: str | None = None                    # dynamic | off
+    caps: dict[str, int] | None = None         # role -> watts
+
+
+def _power_cfg() -> dict:
+    return H.power.cfg()
+
+
+@app.get("/api/power")
+async def get_power():
+    st = await asyncio.to_thread(power.state)
+    return {**_power_cfg(), **st, "capped_by_us": H.power.capped, "message": H.power.message}
+
+
+@app.put("/api/power")
+async def put_power(body: PowerIn):
+    """GUI edits of settings.yaml `power` (kept in the state file, like GPU sharing)."""
+    if body.mode not in (None, "dynamic", "off"):
+        raise HTTPException(400, "mode must be dynamic or off")
+    cur = load_state(H.settings.projects_root).get("power") or {}
+    if body.mode:
+        cur["mode"] = body.mode
+    if body.caps:
+        gpus = await asyncio.to_thread(power.resolve_roles)
+        cur["caps"] = {r: power.clamp(r, w, list(gpus.values())) for r, w in body.caps.items() if r in power.ROLES}
+    save_state(H.settings.projects_root, power=cur)
+    if H.power.capped and body.caps:                     # new caps take effect now
+        H.power.capped = False
+        await H.power.allow_third()
+    if body.mode == "off":
+        H.pool.power_changed()
+    return await get_power()
+
+
+@app.post("/api/power/install")
+async def install_power_helper():
+    ok, msg = await asyncio.to_thread(power.register_helper)
+    if not ok:
+        raise HTTPException(400, msg)
+    return {"ok": True, "message": msg}
 
 
 @app.post("/api/settings/restore_defaults")
@@ -359,6 +446,21 @@ async def get_psettings():
 async def put_psettings(cfg: dict[str, Any]):
     H.set_project_settings(cfg)
     return H.project_settings()
+
+
+class AutoReviewIn(BaseModel):
+    on: bool
+
+
+@app.put("/api/project/auto_review")
+async def put_auto_review(body: AutoReviewIn):
+    """The chat's quick toggle: changes only this key of the project settings."""
+    cfg = H.project_settings()
+    cfg["auto_review"] = body.on
+    H.set_project_settings(cfg)
+    if not body.on:
+        D.review_pending.clear()
+    return cfg
 
 
 # ------------------------------------------------------------------ styles
@@ -543,6 +645,41 @@ async def delete_ref_version(version_id: int, cascade: bool = False):
             s.add(ref)
     bus.publish("reference", id=ref_id)
     return {"failed": failed}
+
+
+def _keep_only_plan(s, ref_id: int, version_id: int, cascade: bool) -> deps.DeletePlan:
+    v = s.get(m.RefVersion, version_id)
+    if v is None or v.ref_id != ref_id:
+        raise HTTPException(404, "no such version of this reference")
+    plan = deps.DeletePlan()
+    for o in s.exec(select(m.RefVersion).where(m.RefVersion.ref_id == ref_id, m.RefVersion.id != version_id)).all():
+        plan.merge(deps.ref_version_delete_plan(s, o.id, cascade))
+    return plan
+
+
+@app.get("/api/references/{ref_id}/keep_only/{version_id}")
+async def keep_only_plan(ref_id: int, version_id: int, cascade: bool = False):
+    p = proj()
+    with p.session() as s:
+        return _plan_json(_keep_only_plan(s, ref_id, version_id, cascade), p)
+
+
+@app.post("/api/references/{ref_id}/keep_only/{version_id}")
+async def keep_only(ref_id: int, version_id: int, cascade: bool = False):
+    """Make this version current and delete every other version of the reference."""
+    p = proj()
+    with p.session() as s:
+        plan = _keep_only_plan(s, ref_id, version_id, cascade)
+        if plan.blocked_by:
+            raise HTTPException(409, "other versions are in use: " + "; ".join(plan.blocked_by))
+        ref = s.get(m.Reference, ref_id)
+        ref.current_version_id = version_id
+        s.add(ref)
+        s.flush()
+        failed = deps.apply_delete(p, s, plan)
+    bus.publish("reference", id=ref_id)
+    bus.publish("shot", id=None)
+    return {"failed": failed, "removed": len(plan.files)}
 
 
 @app.post("/api/references/{ref_id}/current/{version_id}")

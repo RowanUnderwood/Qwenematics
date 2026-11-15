@@ -98,7 +98,7 @@ function wire(e) {
       break
     }
     case 'chat_message':
-      if (e.role === 'assistant') { app.busy = false; app.streaming = ''; app.thinking = ''; app.toolLog = [] }
+      if (e.role === 'assistant' || e.role === 'review') { app.busy = false; app.streaming = ''; app.thinking = ''; app.toolLog = [] }
       if (!app.chat.find((c) => c.id === e.id)) app.chat.push({ id: e.id, role: e.role, content: e.content, attachments: e.attachments || [], tool_calls: e.tool_calls || [] })
       break
     case 'chat_error':
@@ -145,4 +145,20 @@ export function start() {
 export function pin(item) {
   if (!app.context.find((c) => c.type === item.type && c.id === item.id)) app.context.push(item)
   app.tab = 'chat'
+}
+
+// Make a reference version current. When shots use the reference, ask which of them switch.
+export async function useVersion(ref, versionId) {
+  if (ref.used_in_shots?.length) {
+    const r = await guard(() => api.get(`/api/references/${ref.ref_id}/impact`))
+    if (r) app.impact = { ref_id: ref.ref_id, version_id: versionId, shots: r.shots }
+  } else if (await guard(() => api.post(`/api/references/${ref.ref_id}/current/${versionId}`))) await load.refs()
+}
+
+// The reference a lightbox item belongs to: {type: 'ref', id: ref_id} or {type: 'ref_version', id: version_id}.
+export function refOf(item) {
+  if (!item) return null
+  if (item.type === 'ref') return app.refs.find((r) => r.ref_id === item.id) || null
+  if (item.type === 'ref_version') return app.refs.find((r) => r.versions?.some((v) => v.id === item.id)) || null
+  return null
 }
