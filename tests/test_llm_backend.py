@@ -226,6 +226,15 @@ def test_thinking_control_and_role_efforts(harness):
         assert all("reasoning_effort" not in b for b in remote)
         assert [b.get("reasoning_effort") for b in local] == ["none", "low", "none"]
         assert all("chat_template_kwargs" not in b for b in local)
+        bodies.clear()                                  # Qwen4: the template takes off/low/high/xhigh
+        c = LLM("http://x", "m", "low", thinking_control="template_effort")
+        c.http = httpx.AsyncClient(base_url="http://x", transport=httpx.MockTransport(handler))
+        for eff in ("none", "low", "medium", "xhigh"):
+            await c.chat([{"role": "user", "content": "hi"}], effort=eff)
+        await c.close()
+        assert [b["chat_template_kwargs"] for b in bodies] == [
+            {"enable_thinking": False}, {"enable_thinking": True, "reasoning_effort": "low"},
+            {"enable_thinking": True, "reasoning_effort": "high"}, {"enable_thinking": True, "reasoning_effort": "xhigh"}]
     asyncio.run(go())
     asyncio.run(harness.set_llm(backend="remote"))
     assert harness.llm.thinking_control == "enable_thinking" and harness.llm.efforts.get("krea_draft") == "none"

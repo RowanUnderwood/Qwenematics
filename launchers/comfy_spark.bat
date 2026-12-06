@@ -33,6 +33,7 @@ if exist "%MODEL_PATHS%" set EXTRA=--extra-model-paths-config "%MODEL_PATHS%"
     --listen 127.0.0.1 ^
     --port %PORT% ^
     --disable-auto-launch ^
+    --reserve-vram 6 ^
     --input-directory "%SHARED%\input" ^
     --output-directory "%SHARED%\output" ^
     %EXTRA%

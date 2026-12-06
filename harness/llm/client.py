@@ -17,6 +17,7 @@ import httpx
 from PIL import Image
 
 DeltaCb = Callable[[str, str], Awaitable[None] | None]   # (kind: "content"|"reasoning", text)
+TEMPLATE_EFFORTS = {"low": "low", "medium": "high", "xhigh": "xhigh"}   # ours -> Qwen4 template's
 
 
 class LLMError(Exception):
@@ -67,7 +68,9 @@ class LLM:
                  efforts: dict[str, str] | None = None):
         """thinking_control: how effort reaches the server. "reasoning_effort" (Ninfer) sends it
         as is; "enable_thinking" (llama.cpp, which ignores reasoning_effort) can only switch
-        thinking on or off, so any effort but "none" means on. `efforts` maps a role to its effort."""
+        thinking on or off, so any effort but "none" means on. "template_effort" (Qwen4 on
+        llama.cpp) also passes the effort to the chat template, whose levels are off/low/high/xhigh.
+        `efforts` maps a role to its effort."""
         self.base = base_url.rstrip("/")
         self.model = model
         self.effort = effort
@@ -155,8 +158,11 @@ class LLM:
         body: dict[str, Any] = {"model": self.model, "messages": messages, "stream": True,
                                 "max_tokens": max_tokens, "stream_options": {"include_usage": True}}
         eff = effort if effort is not None else self.effort
-        if self.thinking_control == "enable_thinking":
-            body["chat_template_kwargs"] = {"enable_thinking": (eff or "none") != "none"}
+        if self.thinking_control in ("enable_thinking", "template_effort"):
+            on = (eff or "none") != "none"
+            body["chat_template_kwargs"] = {"enable_thinking": on}
+            if on and self.thinking_control == "template_effort":   # Qwen4 has no "medium"
+                body["chat_template_kwargs"]["reasoning_effort"] = TEMPLATE_EFFORTS.get(eff, "high")
         elif eff:
             body["reasoning_effort"] = eff
         if tools:

@@ -27,7 +27,8 @@ def test_auto_detect_picks_spark(no_env):
     assert (s.profile, s.profile_source) == ("spark", "auto")
     assert set(s.servers) == {"image", "video"}                  # server map replaced: no 3090/5090/4090
     assert s.single_gpu
-    assert s.llm["base_url"] == "http://127.0.0.1:8080" and s.llm["launcher"].endswith("Launch-Qwen.bat")
+    assert s.llm["base_url"] == "http://127.0.0.1:8081" and s.llm["launcher"].endswith("Launch-Qwen4.bat")
+    assert s.llm["thinking_control"] == "template_effort"
     assert s.llm["media_mode"] == "frames"
     assert s.comfy_input_dir == Path("C:/Users/rowan/AppData/Local/Comfy-Desktop/ComfyUI-Shared/input")
     assert s.comfy_temp_dir == s.comfy_dir / "temp"

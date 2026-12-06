@@ -283,11 +283,15 @@ class ToolBox:
             mode = shot.mode
         if mode != "t2va" and not slots:
             return {"error": f"mode {mode} needs pictures; assign references first or use t2va"}
-        pending = [x["name"] for x in slots if x["pending"]]
+        missing, rendering = self.h.missing_refs(shot_id)
+        if missing:
+            return {"error": "not queued: no image and none rendering for "
+                             + ", ".join(f"ref {i} '{n}'" for i, n in missing)
+                             + ". Render it, or unassign it from the shot."}
         job = self.h.render_shot(shot_id, rewrite_prompt=rewrite_prompt, change=change)
         out = {"job_id": job, "status": "queued on the video GPU"}
-        if pending:
-            out["note"] = f"it will start once these references finish rendering: {', '.join(pending)}"
+        if rendering:
+            out["note"] = "it will start once these references finish rendering: " + ", ".join(n for _, n in rendering)
         return out
 
     # ---------------------------------------------------------------- misc

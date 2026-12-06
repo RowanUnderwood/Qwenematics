@@ -102,12 +102,12 @@ profiles:
           graph_patches: *spark_patches
     llm:
       backend: local
-      base_url: http://127.0.0.1:8080
-      model: qwen36-genesis-hermes
-      launcher: "C:/Projects/Qwen 35b a3b/Launch-Qwen.bat"
-      stopper: "C:/Projects/Qwen 35b a3b/Stop-Qwen.bat"
-      media_mode: frames         # llama.cpp rejects video_url: clips go as timestamped stills
-      thinking_control: enable_thinking
+      base_url: http://127.0.0.1:8081
+      model: qwen4-35b-a3b-uncensored   # Q5_K_M + F16 mmproj, 128K context. Hermes 3.6: :8080, Launch-Qwen.bat / Stop-Qwen.bat
+      launcher: "C:/Projects/Qwen 35b a3b/Launch-Qwen4.bat"
+      stopper: "C:/Projects/Qwen 35b a3b/Stop-Qwen4.bat"
+      media_mode: frames         # clips go as timestamped stills (native video_url untested here)
+      thinking_control: template_effort   # Qwen4's template takes off/low/high/xhigh
     gpu_sharing:
       image_on_video_gpu: "off"  # nothing to borrow
       image_jobs_in_flight: 2    # llama.cpp runs --parallel 1, so more only queues

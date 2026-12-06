@@ -725,6 +725,18 @@ class Harness:
                             "outdated": bool(v and ref.current_version_id not in (None, v.id))})
         return out
 
+    def missing_refs(self, shot_id: int) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
+        """((id, name) of the shot's references with no image and none rendering, those still rendering)."""
+        with self.p().session() as s:
+            active = {j.payload.get("ref_id") for j in s.exec(select(m.Job).where(
+                m.Job.kind == "ref_image", m.Job.state.in_(["queued", "running"]))).all()}
+            missing, rendering = [], []
+            for x in s.exec(select(m.ShotSlot).where(m.ShotSlot.shot_id == shot_id)).all():
+                ref = s.get(m.Reference, x.ref_id)
+                if x.ref_version_id is None and not ref.current_version_id:
+                    (rendering if ref.id in active else missing).append((ref.id, ref.name))
+        return missing, rendering
+
     async def _resolve_pending_slots(self, ctx: JobCtx, shot_id: int, timeout_s: float = 1800) -> list[dict]:
         """Wait for references that are still rendering, then pin their versions."""
         deadline = time.time() + timeout_s

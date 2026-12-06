@@ -135,6 +135,24 @@ def test_pending_slot_resolves_when_reference_renders(harness, tmp_path):
     asyncio.run(go())
 
 
+def test_render_shot_tool_refuses_reference_with_no_image(harness):
+    """It used to queue a job that failed at once while telling Qwen the reference was still rendering."""
+    async def go():
+        from harness.llm.tools import ToolBox
+        h = harness
+        await h.create_project("Missing")
+        ref_id, _ = h.create_reference("Mara", "character", "a fisherwoman", render=False)
+        sid = h.upsert_shot(None, title="s")
+        h.assign_ref(sid, ref_id=ref_id)
+        submitted = []
+        h.queue.submit = lambda kind, lane, work, payload=None: submitted.append(kind) or 1
+        out = json.loads(await ToolBox(h).run("render_shot", {"shot_id": sid}))
+        assert "not queued" in out["error"] and f"ref {ref_id}" in out["error"] and not submitted
+        assert h.missing_refs(sid) == ([(ref_id, "Mara")], [])
+        await h.close_project()
+    asyncio.run(go())
+
+
 def test_effective_mode():
     from harness.core import effective_mode
     assert effective_mode("ref2va", ["first_frame", "subject"]) == "i2va"
