@@ -255,6 +255,7 @@ class LlmIn(BaseModel):
     backend: str | None = None                 # local | remote
     remote_url: str | None = None              # host:port, with or without http:// and /v1
     remote_model: str | None = None
+    local_model: str | None = None             # pick among the local server's models (settings `model: auto`)
 
 
 def _llm_view() -> dict:
@@ -267,7 +268,21 @@ def _llm_view() -> dict:
 
 @app.get("/api/llm")
 async def get_llm():
-    return {**_llm_view(), "probe": await H.llm.probe()}
+    probe = await H.llm.probe()                 # first: with model "auto" it also settles the name in use
+    view = _llm_view()
+    cfg = H.settings.llm_local
+    if cfg["model"] == "auto":
+        if view["backend"] == "local":
+            p, name = probe, H.llm.model
+        else:
+            c = H._make_llm(cfg)
+            try:
+                p = await c.probe()
+            finally:
+                await c.close()
+            name = c.model
+        view["local"].update(auto=True, up=p["up"], models=p["models"], model=name)
+    return {**view, "probe": probe}
 
 
 @app.post("/api/llm/test")
@@ -295,7 +310,10 @@ async def put_llm(body: LlmIn):
             if H.settings.servers[n].get("requires_llm") == "remote" and await H.clients[n].alive():
                 raise HTTPException(409, f"stop the {H.gpu_label(n)} ComfyUI first: Ninfer needs that GPU")
     url = normalize_llm_url(body.remote_url) if body.remote_url else None
-    await H.set_llm(backend=body.backend, remote_url=url, remote_model=(body.remote_model or "").strip() or None)
+    await H.set_llm(backend=body.backend, remote_url=url, remote_model=(body.remote_model or "").strip() or None,
+                    local_model=(body.local_model or "").strip() or None)
+    if H.llm.auto:
+        await H.llm.alive()                     # settle the model name for the reply
     bus.publish("servers")
     return _llm_view()
 

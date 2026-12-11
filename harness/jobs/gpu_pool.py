@@ -22,6 +22,9 @@ Rules
   one GPU. Every image takes the video slot, so Krea and MiniMax never overlap and the
   existing swap logic empties one model before the other loads. Video still comes first:
   no image starts while a shot waits for the GPU.
+- Needed images first: a shot job waiting for reference images registers them (`needed`).
+  Those waiters go ahead of other images, and on a single GPU they may start even while
+  shots wait for it; otherwise a busy shot line starves the images a waiting shot needs.
 """
 from __future__ import annotations
 
@@ -70,6 +73,8 @@ class GpuPool:
         self.video_jobs = 0                     # shot jobs in flight (writing, rendering or judging)
         self._video_line: list[object] = []     # video_slot waiters, first come first served
         self._waiters: list[asyncio.Future] = []
+        self._keys: dict[asyncio.Future, object] = {}  # waiter -> its key (a reference id), if any
+        self._needed: dict[object, set] = {}           # owner (a shot job) -> keys it waits for
         self._video_wait: asyncio.Event = asyncio.Event()
         self._on_change = on_change
 
@@ -109,12 +114,19 @@ class GpuPool:
         self._request_power()
         return False
 
+    def _urgent(self, fut: asyncio.Future) -> bool:
+        k = self._keys.get(fut)
+        return k is not None and any(k in keys for keys in self._needed.values())
+
     def _dispatch(self):
         self._waiters = [w for w in self._waiters if not w.done()]
+        self._waiters.sort(key=lambda w: not self._urgent(w))         # stable: needed images first
         if self.single:
             # Video first. The shot already rendering holds busy; one waiting blocks new images
-            # so they can't keep taking the GPU each time it frees.
-            while self._waiters and not self.busy[self.V] and not (self.video_demand or self._video_line):
+            # so they can't keep taking the GPU each time it frees. Images a waiting shot needs
+            # still go next, or that shot could wait behind the whole line.
+            while self._waiters and not self.busy[self.V] and (
+                    not (self.video_demand or self._video_line) or self._urgent(self._waiters[0])):
                 self._take(self._waiters.pop(0), self.V)
             return
         if self.X:
@@ -199,6 +211,14 @@ class GpuPool:
         self._video_wait.set()
         self._dispatch()
 
+    def need(self, owner: object, keys: set):
+        """`owner` waits for images with these keys (empty: no longer)."""
+        if keys:
+            self._needed[owner] = set(keys)
+        else:
+            self._needed.pop(owner, None)
+        self._dispatch()
+
     def _take(self, fut: asyncio.Future, server: str):
         log.info("image -> %s (waiting %d, backlog %d, video has %s)", server, len(self._waiters),
                  self._backlog(), self.loaded[self.V])
@@ -217,10 +237,13 @@ class GpuPool:
 
     # ------------------------------------------------------------ slots
     @asynccontextmanager
-    async def image_slot(self):
-        """Yields the server name to render one Krea image on."""
+    async def image_slot(self, key: object = None):
+        """Yields the server name to render one Krea image on. `key` (a reference id) lets a
+        shot waiting for that image move it ahead (see `need`)."""
         fut = asyncio.get_running_loop().create_future()
         self._waiters.append(fut)
+        if key is not None:
+            self._keys[fut] = key
         self._dispatch()
         try:
             server = await fut
@@ -231,6 +254,8 @@ class GpuPool:
                 fut.cancel()
                 self._dispatch()
             raise
+        finally:
+            self._keys.pop(fut, None)
         t, ok = time.monotonic(), False
         cold = server in (self.V, *self.X) and self.loaded[server] != KREA
         try:

@@ -27,7 +27,8 @@ def test_auto_detect_picks_spark(no_env):
     assert (s.profile, s.profile_source) == ("spark", "auto")
     assert set(s.servers) == {"image", "video"}                  # server map replaced: no 3090/5090/4090
     assert s.single_gpu
-    assert s.llm["base_url"] == "http://127.0.0.1:8081" and s.llm["launcher"].endswith("Launch-Qwen4.bat")
+    assert s.llm["base_url"] == "http://127.0.0.1:8080" and s.llm["launcher"].endswith("Launch-Basalt.bat")
+    assert s.llm["model"] == "auto"                              # the name comes from the server
     assert s.llm["thinking_control"] == "template_effort"
     assert s.llm["media_mode"] == "frames"
     assert s.comfy_input_dir == Path("C:/Users/rowan/AppData/Local/Comfy-Desktop/ComfyUI-Shared/input")
@@ -201,3 +202,26 @@ def test_single_pool_never_overlaps_and_video_goes_first():
     order = asyncio.run(go())
     assert order[:2] == ["img0", "video"]           # the waiting images don't jump ahead of the shot
     assert sorted(order) == sorted(["img0", "img1", "img2", "img3", "video"])
+
+
+def test_single_pool_runs_images_a_waiting_shot_needs_before_queued_video():
+    """A shot waiting for reference 6 used to time out while other shots kept the GPU."""
+    async def go():
+        pool, order = _single_pool([]), []
+
+        async def video(i):
+            async with pool.video_slot():
+                order.append(f"video{i}")
+                await asyncio.sleep(0.01)
+
+        async def image(key):
+            await asyncio.sleep(0.002)               # arrives while video0 renders, video1 waiting
+            async with pool.image_slot(key=key):
+                order.append(f"img{key}")
+
+        pool.need("shot3", {6})
+        await asyncio.gather(video(0), video(1), image(5), image(6))
+        pool.need("shot3", set())
+        assert pool._needed == {} and pool._keys == {}
+        return order
+    assert asyncio.run(go()) == ["video0", "img6", "video1", "img5"]

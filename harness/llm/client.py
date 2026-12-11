@@ -65,14 +65,17 @@ class Reply:
 class LLM:
     def __init__(self, base_url: str, model: str, effort: str | None = "low", timeout: float = 900,
                  stall_check_s: float = 60, thinking_control: str = "reasoning_effort",
-                 efforts: dict[str, str] | None = None):
+                 efforts: dict[str, str] | None = None, prefer: str | None = None):
         """thinking_control: how effort reaches the server. "reasoning_effort" (Ninfer) sends it
         as is; "enable_thinking" (llama.cpp, which ignores reasoning_effort) can only switch
         thinking on or off, so any effort but "none" means on. "template_effort" (Qwen4 on
         llama.cpp) also passes the effort to the chat template, whose levels are off/low/high/xhigh.
-        `efforts` maps a role to its effort."""
+        `efforts` maps a role to its effort. model "auto" takes the name from /v1/models:
+        `prefer` if the server offers it, else the one in use, else the first."""
         self.base = base_url.rstrip("/")
-        self.model = model
+        self.auto = model == "auto"
+        self.prefer = prefer or ""
+        self.model = (self.prefer or model) if self.auto else model
         self.effort = effort
         self.thinking_control = thinking_control
         self.efforts = dict(efforts or {})
@@ -89,14 +92,31 @@ class LLM:
 
     async def alive(self) -> bool:
         try:
-            return (await self.http.get("/v1/models", timeout=3)).status_code == 200
+            await self._models(timeout=3)
+            return True
         except httpx.HTTPError:
             return False
+
+    async def _models(self, timeout: float = 5) -> list[dict]:
+        """The server's model entries. With model "auto", also updates the name in use."""
+        r = await self.http.get("/v1/models", timeout=timeout)
+        r.raise_for_status()
+        try:
+            data = r.json().get("data") or []
+        except (ValueError, AttributeError):
+            data = []
+        ids = [m["id"] for m in data if m.get("id")]
+        if self.auto and ids:
+            name = next((n for n in (self.prefer, self.model) if n in ids), ids[0])
+            if name != self.model:
+                self.model, self._context_window = name, None
+        return data
 
     async def context_window(self, default: int = 65536) -> int:
         if self._context_window is None:
             try:
-                data = (await self.http.get("/v1/models", timeout=5)).json().get("data", [{}])[0]
+                models = await self._models()
+                data = next((m for m in models if m.get("id") == self.model), models[0])
                 n = (data.get("context_window") or data.get("max_model_len")
                      or (data.get("meta") or {}).get("n_ctx"))           # llama.cpp
                 self._context_window = int(n or default)
@@ -109,10 +129,8 @@ class LLM:
         out: dict[str, Any] = {"up": False, "models": [], "model_found": False, "vision": None,
                                "video": None, "n_ctx": None, "vision_ok": None, "error": ""}
         try:
-            r = await self.http.get("/v1/models", timeout=5)
-            r.raise_for_status()
-            data = r.json().get("data") or []
-        except (httpx.HTTPError, ValueError) as e:
+            data = await self._models()
+        except httpx.HTTPError as e:
             out["error"] = f"{type(e).__name__}: {e}"[:300]
             return out
         out["up"] = True
@@ -155,6 +173,11 @@ class LLM:
                    effort: str | None = None, max_tokens: int = 4096, temperature: float | None = None,
                    on_delta: DeltaCb | None = None, tool_choice: str | None = None,
                    response_format: dict | None = None) -> Reply:
+        if self.auto:                                       # the server may have been restarted with another model
+            try:
+                await self._models()
+            except httpx.HTTPError:
+                pass                                        # the request itself reports a dead server
         body: dict[str, Any] = {"model": self.model, "messages": messages, "stream": True,
                                 "max_tokens": max_tokens, "stream_options": {"include_usage": True}}
         eff = effort if effort is not None else self.effort

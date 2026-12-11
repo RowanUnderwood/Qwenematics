@@ -81,14 +81,23 @@ class Settings:
     def llm(self) -> dict:
         """The active LLM profile: settings.yaml `llm`, or its `remote` block overlaid when the
         GUI (state file `llm`) picked the remote backend. A remote has no launcher/stopper."""
-        base = {k: v for k, v in self.raw["llm"].items() if k != "remote"}
+        base = self.llm_local
         st = load_state(self.projects_root).get("llm") or {}
         remote = self.llm_remote
         backend = st.get("backend") or base.get("backend") or "local"
         if backend == "remote":
-            base = {k: v for k, v in base.items() if k not in ("launcher", "stopper")}
+            base = {k: v for k, v in base.items() if k not in ("launcher", "stopper", "prefer_model")}
             base.update({"media_mode": "frames", **remote})
         base["backend"] = backend
+        return base
+
+    @property
+    def llm_local(self) -> dict:
+        """settings.yaml `llm` without `remote`. With `model: auto` the client asks the server for
+        its models; `prefer_model` is the GUI's pick when there are several."""
+        base = {k: v for k, v in self.raw["llm"].items() if k != "remote"}
+        if base.get("model") == "auto":
+            base["prefer_model"] = (load_state(self.projects_root).get("llm") or {}).get("local_model") or None
         return base
 
     @property

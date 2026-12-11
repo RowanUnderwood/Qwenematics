@@ -112,17 +112,18 @@ class Harness:
                 bus.publish("servers")
         self._power_task = asyncio.get_running_loop().create_task(cap())
 
-    def _make_llm(self) -> LLM:
-        c = self.settings.llm
+    def _make_llm(self, c: dict | None = None) -> LLM:
+        c = c or self.settings.llm
         return LLM(c["base_url"], c["model"], c.get("reasoning_effort", "low"),
-                   thinking_control=c.get("thinking_control") or "reasoning_effort", efforts=c.get("efforts"))
+                   thinking_control=c.get("thinking_control") or "reasoning_effort", efforts=c.get("efforts"),
+                   prefer=c.get("prefer_model"))
 
     def llm_jobs(self) -> int:
         """Image and video jobs queued or running: they call the LLM."""
         return sum(self.queue.pending(l) for l in ("image", "video")) if self.queue else 0
 
     async def set_llm(self, **changes):
-        """Switch the LLM backend or edit the remote's url/model (state file `llm`), then
+        """Switch the LLM backend or edit the remote's url/model or the local model pick (state file `llm`), then
         rebuild the client. The caller makes sure nothing is mid-call."""
         st = dict(load_state(self.settings.projects_root).get("llm") or {})
         st.update({k: v for k, v in changes.items() if v is not None})
@@ -557,7 +558,7 @@ class Harness:
             ctx.progress((i + 0.05) / rounds, f"waiting for a GPU for {name}")
             tag = f"ref{ref_id}_{int(time.time())}"
             t0 = time.monotonic()
-            async with self.pool.image_slot() as server:
+            async with self.pool.image_slot(key=ref_id) as server:
                 tm["wait_gpu_s"] += time.monotonic() - t0
                 ctx.check()
                 ctx.progress((i + 0.1) / rounds, f"rendering {name} on {self.gpu_label(server)} (round {i + 1}/{rounds})")
@@ -737,12 +738,20 @@ class Harness:
                     (rendering if ref.id in active else missing).append((ref.id, ref.name))
         return missing, rendering
 
-    async def _resolve_pending_slots(self, ctx: JobCtx, shot_id: int, timeout_s: float = 1800) -> list[dict]:
-        """Wait for references that are still rendering, then pin their versions."""
-        deadline = time.time() + timeout_s
+    async def _resolve_pending_slots(self, ctx: JobCtx, shot_id: int) -> list[dict]:
+        """Wait for references that are still rendering, then pin their versions. No time limit:
+        their image jobs may queue behind other shots for a long time, and if one ends without
+        an image this fails at once. Meanwhile the pool renders those images ahead of others."""
+        owner = ("shot", ctx.job_id)
+        try:
+            return await self._wait_pending_slots(ctx, shot_id, owner)
+        finally:
+            self.pool.need(owner, set())
+
+    async def _wait_pending_slots(self, ctx: JobCtx, shot_id: int, owner: object) -> list[dict]:
         while True:
             ctx.check()
-            waiting = []
+            waiting, ids = [], set()
             with self.p().session() as s:
                 for x in s.exec(select(m.ShotSlot).where(m.ShotSlot.shot_id == shot_id)).all():
                     if x.ref_version_id is not None:
@@ -759,10 +768,10 @@ class Harness:
                         raise HarnessError(f"reference '{ref.name}' has no image and none is rendering - "
                                            "render or upload it, or remove it from the shot")
                     waiting.append(ref.name)
+                    ids.add(ref.id)
+            self.pool.need(owner, ids)
             if not waiting:
                 return self.shot_slots(shot_id)
-            if time.time() > deadline:
-                raise HarnessError(f"gave up waiting for references: {', '.join(waiting)}")
             ctx.progress(0.0, f"waiting for reference images: {', '.join(waiting)}")
             await asyncio.sleep(3)
 

@@ -53,16 +53,23 @@
     toast('Defaults restored')
   }
   let llm = $state(null)                 // /api/llm: backend, active, local, remote
-  let llmForm = $state({ backend: 'local', url: '', model: '' })
+  let llmForm = $state({ backend: 'local', url: '', model: '', localModel: '' })
   let llmTest = $state(null)             // last /api/llm/test result
   let testing = $state(false)
   async function loadLlm() {
     const r = await guard(() => api.get('/api/llm'))
     if (!r) return
     llm = r
-    llmForm = { backend: r.backend, url: (r.remote.base_url || '').replace(/^https?:\/\//, ''), model: r.remote.model || '' }
+    llmForm = { backend: r.backend, url: (r.remote.base_url || '').replace(/^https?:\/\//, ''), model: r.remote.model || '', localModel: r.local.model || '' }
   }
   loadLlm()
+  const localModels = $derived(llm?.local.models || [])   // filled when settings.yaml has `model: auto`
+  async function refreshLocal() {        // re-read the local server's models, keeping unsaved edits
+    const r = await guard(() => api.get('/api/llm'))
+    if (!r) return
+    llm = r
+    if (!r.local.models?.includes(llmForm.localModel)) llmForm.localModel = r.local.model || ''
+  }
   async function testLlm() {
     testing = true; llmTest = null
     llmTest = await guard(() => api.post('/api/llm/test', { remote_url: llmForm.url, remote_model: llmForm.model }))
@@ -70,6 +77,7 @@
   }
   async function saveLlm() {
     const body = { backend: llmForm.backend, remote_url: llmForm.url, remote_model: llmForm.model }
+    if (localModels.length > 1) body.local_model = llmForm.localModel
     let r
     try { r = await api.put('/api/llm', body) } catch (e) {
       const extra = Object.entries(app.status?.servers || {}).find(([, s]) => s.extra && s.up)
@@ -137,7 +145,13 @@ Stop the ${extra[0]} ComfyUI now and switch to Local?`)) return
   {#if llm}
     <div class="card col">
       <div class="row">
-        <label class="row"><input type="radio" value="local" bind:group={llmForm.backend} /> Local: {single ? 'on this machine' : 'Ninfer on the 4090'} ({llm.local.model})</label>
+        <label class="row"><input type="radio" value="local" bind:group={llmForm.backend} /> Local: {single ? 'on this machine' : 'Ninfer on the 4090'} ({llm.local.auto && !llm.local.up ? `nothing running at ${llm.local.base_url}` : llm.local.model})</label>
+        {#if localModels.length > 1}
+          <select bind:value={llmForm.localModel} title="Models offered by {llm.local.base_url}">
+            {#each localModels as id}<option value={id}>{id}</option>{/each}
+          </select>
+        {/if}
+        {#if llm.local.auto}<button class="small" onclick={refreshLocal} title="Ask {llm.local.base_url} for its models again">↻</button>{/if}
         <label class="row"><input type="radio" value="remote" bind:group={llmForm.backend} /> Remote: llama.cpp on the LAN</label>
       </div>
       <div class="row">

@@ -240,3 +240,58 @@ def test_thinking_control_and_role_efforts(harness):
     assert harness.llm.thinking_control == "enable_thinking" and harness.llm.efforts.get("krea_draft") == "none"
     asyncio.run(harness.set_llm(backend="local"))
     assert harness.llm.thinking_control == "reasoning_effort"
+
+
+def _serving(c: LLM, ids: list[str], sent: list[str]) -> LLM:
+    """Point a client at a fake server offering `ids` (mutable); chat model names go to `sent`."""
+    import json as _json
+
+    def handler(req: httpx.Request):
+        if req.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": i, "meta": {"n_ctx": 1000 * len(i)}} for i in ids]})
+        if req.url.path == "/props":
+            return httpx.Response(404)
+        sent.append(_json.loads(req.content)["model"])
+        return httpx.Response(200, text='data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n')
+    c.http = httpx.AsyncClient(base_url="http://x", transport=httpx.MockTransport(handler))
+    return c
+
+
+def test_auto_model_follows_the_server():
+    async def go():
+        ids, sent = ["a", "bbb"], []
+        msg = [{"role": "user", "content": "x"}]
+        c = _serving(LLM("http://x", "auto", prefer="bbb"), ids, sent)
+        await c.chat(msg)
+        assert await c.context_window() == 3000                  # the picked model's, not the first one's
+        ids[:] = ["cc"]                                          # restarted with another model
+        await c.chat(msg)
+        assert await c.context_window() == 2000
+        ids[:] = ["a", "bbb"]
+        await c.chat(msg)
+        assert sent == ["bbb", "cc", "bbb"] and (await c.probe())["model_found"]
+        fixed = _serving(LLM("http://x", "named"), ids, sent)    # a configured name is never replaced
+        await fixed.chat(msg)
+        assert sent[-1] == "named" and not (await fixed.probe())["model_found"]
+    asyncio.run(go())
+
+
+def test_llm_api_lists_and_picks_local_models(harness, monkeypatch):
+    raw = harness.settings.raw
+    monkeypatch.setattr(harness.settings, "raw", {**raw, "llm": {**raw["llm"], "model": "auto"}})
+    make = harness._make_llm
+    monkeypatch.setattr(harness, "_make_llm", lambda c=None: _serving(make(c), ["a", "b"], []))
+    harness.llm = harness._make_llm()
+    monkeypatch.setattr(server, "H", harness, raising=False)
+    monkeypatch.setattr(server, "D", Director(harness), raising=False)
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as c:
+            r = (await c.get("/api/llm")).json()
+            assert r["local"]["models"] == ["a", "b"] and r["local"]["model"] == r["active"]["model"] == "a"
+            r = (await c.put("/api/llm", json={"backend": "local", "local_model": "b"})).json()
+            assert r["active"]["model"] == "b"
+            await c.put("/api/llm", json={"backend": "remote", "remote_model": "r"})
+            r = (await c.get("/api/llm")).json()                 # still listed while Remote is active
+            assert r["active"]["model"] == "r" and r["local"]["model"] == "b" and r["local"]["models"] == ["a", "b"]
+    asyncio.run(go())
