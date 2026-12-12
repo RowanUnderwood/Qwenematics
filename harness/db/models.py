@@ -57,6 +57,7 @@ class Reference(SQLModel, table=True):
     tags: list[str] = _json(list)
     description: str = ""                  # what it should depict (the design intent)
     current_version_id: Optional[int] = None
+    collection: str = Field(default="", index=True)   # a group in the Images tab, e.g. one MiSTer session
     created: datetime = Field(default_factory=now)
 
 
@@ -65,7 +66,7 @@ class RefVersion(SQLModel, table=True):
     ref_id: int = Field(index=True, foreign_key="reference.id")
     n: int = 1
     file_id: Optional[int] = Field(default=None, foreign_key="filerec.id")
-    source: str = "generated"              # generated | uploaded | frame_grab
+    source: str = "generated"              # generated | uploaded | frame_grab | mister | captioned
     prompt: str = ""
     params: dict[str, Any] = _json(dict)
     workflow: str = ""                     # "<id>@<version>"
@@ -151,3 +152,18 @@ class Job(SQLModel, table=True):
     created: datetime = Field(default_factory=now)
     started: Optional[datetime] = None
     finished: Optional[datetime] = None
+
+
+class Comic(SQLModel, table=True):
+    """An ordered list of images, one per page (image-only projects)."""
+    id: Optional[int] = Field(default=None, primary_key=True)
+    title: str = ""
+    created: datetime = Field(default_factory=now)
+
+
+class ComicPage(SQLModel, table=True):
+    """A page shows its reference's current version, so a captioned version replaces it in place."""
+    id: Optional[int] = Field(default=None, primary_key=True)
+    comic_id: int = Field(index=True, foreign_key="comic.id")
+    ref_id: int = Field(index=True, foreign_key="reference.id")
+    order: float = Field(default=0, index=True)

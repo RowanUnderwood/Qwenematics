@@ -50,8 +50,9 @@ def _short_args(arguments: str) -> str:
 REVIEW_MAX_ITEMS = 6
 REVIEW_QUIET_S = 300          # with renders still running, review what's done after this long with nothing new
 REVIEW_NOTE = ("[Harness, not the user] These renders just finished: {labels}. Look at them and tell the user in "
-               "1-3 sentences what works and, at most, one suggestion. You can't render now; the user replies if "
-               "they want a change.")
+               "1-3 sentences what works and, at most, one suggestion. You have no tools now, so don't say you're "
+               "doing anything now or next. If part of the user's request is still undone, say what's left and ask "
+               "them to say go.")
 AUTO_REVIEW_RULE = ("Auto-review is on: when renders finish, the harness shows them to you and asks for a short "
                     "comment, so don't wait for them yourself.")
 
@@ -95,13 +96,24 @@ class Director:
                     lines.append(f"  #{i} shot_id={x.id} '{x.title}' {x.mode} {x.duration_s:g}s [{status}{stale}] "
                                  f"{x.description[:120]} | pictures: {pics or '-'}")
             refs = s.exec(select(m.Reference).order_by(m.Reference.id)).all()
+            streamed = [r for r in refs if "mister" in (r.tags or []) and r.collection.startswith("MiSTer")]
+            refs = [r for r in refs if r not in streamed]
             label = "IMAGES" if image_only else "REFERENCES"
             lines.append(f"{label} ({len(refs)}):" if refs else f"{label}: none yet")
+            if streamed:
+                lines.append(f"  (+{len(streamed)} MiSTer-mode images in {len({r.collection for r in streamed})} "
+                             "collection(s), not listed; search_references finds them)")
             for r in refs[-60:]:
                 v = s.get(m.RefVersion, r.current_version_id) if r.current_version_id else None
                 cap = (v.caption if v else "rendering...")[:110]
                 lines.append(f"  ref_id={r.id} [{r.kind}] {r.name} v{v.n if v else 0}: {cap}")
+            if image_only:
+                for c in s.exec(select(m.Comic).order_by(m.Comic.id)).all():
+                    pages = s.exec(select(m.ComicPage).where(m.ComicPage.comic_id == c.id).order_by(m.ComicPage.order)).all()
+                    lines.append(f"COMIC comic_id={c.id} '{c.title}': pages (ref_ids in order) "
+                                 + (", ".join(str(p.ref_id) for p in pages) or "none yet"))
             jobs = s.exec(select(m.Job).where(m.Job.state.in_(["queued", "running"]))).all()
+            jobs = [j for j in jobs if j.kind != "mister_image"]
             if jobs:
                 lines.append("ACTIVE JOBS: " + "; ".join(f"#{j.id} {j.kind} {j.state} {int(j.progress * 100)}% {j.message[:60]}"
                                                          for j in jobs))

@@ -73,6 +73,11 @@ class Settings:
         sv = self.servers
         return "image" in sv and "video" in sv and sv["image"]["url"].rstrip("/") == sv["video"]["url"].rstrip("/")
 
+    @property
+    def mister(self) -> dict:
+        """settings.yaml `mister`: the MiSTer SSH config and per-host labels/aspects."""
+        return self.raw.get("mister") or {}
+
     def server_launcher(self, name: str) -> Path | None:
         l = self.servers[name].get("launcher")
         return self._p(l) if l else None

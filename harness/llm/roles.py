@@ -293,3 +293,44 @@ async def caption(llm: LLM, *, image_part: dict, name: str, kind: str, image_onl
         return await llm.json_call(msgs, max_tokens=600, effort="none")
     except Exception:
         return {"caption": "", "tags": []}
+
+
+MISTER_PRESETS = {
+    "faithful": "Stay close to the screenshot: the same scene, subjects, layout, camera view and colours, "
+                "rendered as a detailed high-quality illustration of that moment.",
+    "reimagine": "Reimagine the scene as if it were real: a cinematic photograph of the same moment, with "
+                 "the same subjects, layout and camera view, but realistic materials, lighting and detail.",
+    "restyle": "Keep the scene, subjects and layout, and render it in the project's locked style "
+               "(or a striking art style of your choice if none is locked).",
+}
+
+
+async def place_text(llm: LLM, *, image_part: dict, text: str, style: str, options: list[str]) -> str:
+    """One vision call: where on the panel a new caption box or balloon covers the least. Returns one of options."""
+    from ..render.caption import canon
+    task = f"NEW BOX: {'speech balloon' if style == 'speech' else 'caption box'} with the words: \"{text}\"\nOPTIONS: {', '.join(options)}"
+    msgs = [{"role": "system", "content": prompt_file("place_text.md")},
+            {"role": "user", "content": [image_part, {"type": "text", "text": task}]}]
+    out = await llm.json_call(msgs, max_tokens=3000, effort=_effort(llm, "place_text"))
+    pos = canon(str(out.get("position") or ""))
+    if pos not in options:
+        raise LLMError(f"Qwen placed the text at {pos!r}, not one of the options")
+    return pos
+
+
+async def describe_screenshot(llm: LLM, *, image_part: dict, instructions: str, style: str | None = None,
+                              frame: str | None = None, core: str | None = None) -> dict[str, Any]:
+    """One vision call: a MiSTer screenshot -> {name, prompt, caption, tags} with a ready Krea prompt."""
+    task = [f"Running core: {core}" if core and core != "?" else "", f"Frame: {frame}" if frame else "",
+            f"USER'S INSTRUCTIONS: {instructions.strip() or MISTER_PRESETS['faithful']}"]
+    if style:
+        task.append(f"LOCKED STYLE (use this exact line as the Style block):\n{style}")
+    msgs = [{"role": "system", "content": prompt_file("mister_describe.md")},
+            {"role": "user", "content": [image_part, {"type": "text", "text": "\n".join(t for t in task if t)}]}]
+    out = await llm.json_call(msgs, max_tokens=8000, effort=_effort(llm, "mister"))
+    prompt = str(out.get("prompt") or "").strip()
+    if not prompt:
+        raise LLMError("Qwen described the screenshot without a prompt")
+    tags = [str(t).lower()[:30] for t in (out.get("tags") or []) if str(t).strip()][:8]
+    return {"name": str(out.get("name") or "MiSTer scene").strip()[:60], "prompt": style_lib.enforce_style(prompt, style),
+            "caption": str(out.get("caption") or "").strip()[:400], "tags": tags}

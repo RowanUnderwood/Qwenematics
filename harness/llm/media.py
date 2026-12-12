@@ -36,12 +36,16 @@ def _fit(w: int, h: int, edge: int) -> tuple[int, int]:
 def image_part(path: Path, edge: int = 768) -> tuple[dict, int]:
     """(image_url part, estimated tokens)."""
     with Image.open(path) as im:
-        im = im.convert("RGB")
-        w, h = _fit(*im.size, edge)
-        if (w, h) != im.size:
-            im = im.resize((w, h), Image.LANCZOS)
-        buf = io.BytesIO()
-        im.save(buf, "JPEG", quality=88)
+        return image_part_from(im, edge)
+
+
+def image_part_from(im: Image.Image, edge: int = 768) -> tuple[dict, int]:
+    im = im.convert("RGB")
+    w, h = _fit(*im.size, edge)
+    if (w, h) != im.size:
+        im = im.resize((w, h), Image.LANCZOS)
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", quality=88)
     uri = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
     return {"type": "image_url", "image_url": {"url": uri}}, image_tokens(w, h)
 

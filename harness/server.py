@@ -20,7 +20,7 @@ from PIL import Image
 from pydantic import BaseModel
 from sqlmodel import select
 
-from . import power, procs, styles
+from . import gallery, mister, power, procs, styles
 from .config import ROOT, load_state, normalize_llm_url, save_state
 from .core import DEFAULT_PROJECT_SETTINGS, Harness, HarnessError
 from .db import deps
@@ -305,7 +305,7 @@ async def put_llm(body: LlmIn):
         raise HTTPException(400, "backend must be local or remote")
     if D.busy or H.llm_jobs():
         raise HTTPException(409, "Qwen is busy (chat or image/video jobs running); switch when they finish")
-    if body.backend == "local":
+    if body.backend == "local" and H.settings.llm["backend"] != "local":    # only a switch to Ninfer needs the 4090
         for n in H.extra:
             if H.settings.servers[n].get("requires_llm") == "remote" and await H.clients[n].alive():
                 raise HTTPException(409, f"stop the {H.gpu_label(n)} ComfyUI first: Ninfer needs that GPU")
@@ -580,19 +580,233 @@ async def del_bible(entry_id: int):
 
 
 # ------------------------------------------------------------------ references
+def _version_json(v: m.RefVersion) -> dict:
+    p = v.params or {}
+    return {"id": v.id, "n": v.n, "file_id": v.file_id, "caption": v.caption, "prompt": v.prompt,
+            "seed": v.seed, "workflow": v.workflow, "source": v.source,
+            "score": (v.critic or {}).get("score"), "critic": v.critic, "created": v.created,
+            "source_file_id": p.get("source_file_id"), "text_boxes": p.get("text_boxes") or []}
+
+
+def _refs_json(s, refs: list[m.Reference]) -> list[dict]:
+    """In three queries, not three per image: MiSTer sessions put thousands of images in a project."""
+    ids = [r.id for r in refs]
+    vers: dict[int, list] = {}
+    shots: dict[int, set] = {}
+    if ids:
+        for v in s.exec(select(m.RefVersion).where(m.RefVersion.ref_id.in_(ids)).order_by(m.RefVersion.n)).all():
+            vers.setdefault(v.ref_id, []).append(v)
+        for sl in s.exec(select(m.ShotSlot).where(m.ShotSlot.ref_id.in_(ids))).all():
+            shots.setdefault(sl.ref_id, set()).add(sl.shot_id)
+    out = []
+    for ref in refs:
+        vs = vers.get(ref.id, [])
+        cur = next((v for v in vs if v.id == ref.current_version_id), None)
+        out.append({"ref_id": ref.id, "name": ref.name, "kind": ref.kind, "tags": ref.tags,
+                    "description": ref.description, "current_version": cur.id if cur else None,
+                    "version_n": cur.n if cur else None, "caption": cur.caption if cur else "",
+                    "file_id": cur.file_id if cur else None, "collection": ref.collection, "created": ref.created,
+                    "used_in_shots": sorted(shots.get(ref.id, ())), "versions": [_version_json(v) for v in vs]})
+    return out
+
+
 @app.get("/api/references")
 async def references():
-    out = []
     with proj().session() as s:
-        for ref in s.exec(select(m.Reference).order_by(m.Reference.id)).all():
-            d = H.ref_summary(s, ref)
-            d["versions"] = [{"id": v.id, "n": v.n, "file_id": v.file_id, "caption": v.caption, "prompt": v.prompt,
-                              "seed": v.seed, "workflow": v.workflow, "source": v.source,
-                              "score": (v.critic or {}).get("score"), "critic": v.critic, "created": v.created}
-                             for v in s.exec(select(m.RefVersion).where(m.RefVersion.ref_id == ref.id)
-                                             .order_by(m.RefVersion.n)).all()]
-            out.append(d)
-    return out
+        return _refs_json(s, s.exec(select(m.Reference).order_by(m.Reference.id)).all())
+
+
+@app.get("/api/references/{ref_id}")
+async def reference(ref_id: int):
+    with proj().session() as s:
+        ref = s.get(m.Reference, ref_id)
+        if ref is None:
+            raise HTTPException(404, "no such image")
+        return _refs_json(s, [ref])[0]
+
+
+class RefIdsIn(BaseModel):
+    ref_ids: list[int]
+    cascade: bool = False
+    collection: str | None = None
+
+
+def _bulk_plan(s, ids: list[int], cascade: bool) -> deps.DeletePlan:
+    plan = deps.DeletePlan()
+    for rid in dict.fromkeys(ids):
+        if s.get(m.Reference, rid) is not None:
+            plan.merge(deps.ref_delete_plan(s, rid, cascade))
+    return plan
+
+
+@app.post("/api/references/bulk/delete_plan")
+async def bulk_delete_plan(b: RefIdsIn):
+    p = proj()
+    with p.session() as s:
+        return _plan_json(_bulk_plan(s, b.ref_ids, b.cascade), p)
+
+
+@app.post("/api/references/bulk/delete")
+async def bulk_delete(b: RefIdsIn):
+    p = proj()
+    with p.session() as s:
+        failed = deps.apply_delete(p, s, _bulk_plan(s, b.ref_ids, b.cascade))
+    bus.publish("reference", id=None)
+    bus.publish("comic", id=None)
+    bus.publish("shot", id=None)
+    return {"failed": failed}
+
+
+@app.post("/api/references/bulk/collection")
+async def bulk_collection(b: RefIdsIn):
+    with proj().session() as s:
+        for rid in b.ref_ids:
+            ref = s.get(m.Reference, rid)
+            if ref is not None:
+                ref.collection = (b.collection or "").strip()
+                s.add(ref)
+    bus.publish("reference", id=None)
+    return {"ok": True}
+
+
+class TextIn(BaseModel):
+    text: str
+    position: str = "auto"
+    style: str = "caption"
+
+
+@app.post("/api/references/{ref_id}/text")
+async def add_text(ref_id: int, t: TextIn):
+    return {"job_id": H.add_text(ref_id, t.text, t.position, t.style)}
+
+
+# ------------------------------------------------------------------ comics
+class ComicIn(BaseModel):
+    title: str = ""
+
+
+class PagesIn(BaseModel):
+    ref_ids: list[int]
+    after_ref_id: int | None = None
+
+
+@app.get("/api/comics")
+async def comics():
+    proj()
+    return H.comics()
+
+
+@app.post("/api/comics")
+async def create_comic(c: ComicIn):
+    return {"comic_id": H.comic_create(c.title)}
+
+
+@app.put("/api/comics/{comic_id}")
+async def rename_comic(comic_id: int, c: ComicIn):
+    H.comic_rename(comic_id, c.title)
+    return {"ok": True}
+
+
+@app.delete("/api/comics/{comic_id}")
+async def delete_comic(comic_id: int):
+    H.comic_delete(comic_id)
+    return {"ok": True}
+
+
+@app.post("/api/comics/{comic_id}/pages")
+async def add_pages(comic_id: int, p: PagesIn):
+    H.comic_add_pages(comic_id, p.ref_ids, p.after_ref_id)
+    return {"ok": True}
+
+
+@app.delete("/api/comics/{comic_id}/pages/{ref_id}")
+async def remove_page(comic_id: int, ref_id: int):
+    H.comic_remove_page(comic_id, ref_id)
+    return {"ok": True}
+
+
+@app.put("/api/comics/{comic_id}/order")
+async def reorder_pages(comic_id: int, p: PagesIn):
+    H.comic_reorder(comic_id, p.ref_ids)
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ MiSTer Inspired mode
+class MisterIn(BaseModel):
+    host: str | None = None
+    preset: str | None = None
+    instructions: str | None = None
+    in_flight: int | None = None
+    skip_unchanged: bool | None = None
+    scaled: bool | None = None
+
+
+@app.get("/api/mister")
+async def mister_info():
+    from .llm.roles import MISTER_PRESETS
+    cfg = H.settings.mister
+    return {"hosts": mister.hosts(cfg), "configured": bool(cfg.get("ssh_config")) and Path(cfg["ssh_config"]).is_file(),
+            "ssh_config": cfg.get("ssh_config"), "presets": MISTER_PRESETS,
+            "prefs": H.mister_prefs() if H.project else None, "status": H.mister_status()}
+
+
+@app.put("/api/mister")
+async def mister_prefs(b: MisterIn):
+    proj()
+    H.set_mister_prefs(b.model_dump(exclude_none=True))
+    return H.mister_prefs()
+
+
+@app.post("/api/mister/test")
+async def mister_test(b: MisterIn):
+    try:
+        return await mister.MisterLink(H.settings.mister, b.host or "").test()
+    except mister.MisterError as e:
+        raise HarnessError(str(e))
+
+
+@app.post("/api/mister/start")
+async def mister_start(b: MisterIn):
+    proj()
+    prefs = {**H.mister_prefs(), **b.model_dump(exclude_none=True)}
+    if not prefs.get("host"):
+        raise HarnessError("choose a MiSTer")
+    H.set_mister_prefs(prefs)
+    await H.ensure_object_info("image")
+    try:
+        return await H.mister_start(prefs["host"], prefs["instructions"], int(prefs["in_flight"]),
+                                    bool(prefs["skip_unchanged"]), bool(prefs["scaled"]))
+    except mister.MisterError as e:
+        raise HarnessError(str(e))
+
+
+@app.post("/api/mister/stop")
+async def mister_stop():
+    return await H.mister_stop()
+
+
+# ------------------------------------------------------------------ gallery (every project, read-only)
+@app.get("/api/gallery")
+async def gallery_images(project: str = "all", collection: str | None = None, versions: str = "current",
+                         sources: bool = False):
+    try:
+        return await asyncio.to_thread(gallery.images, H.settings.projects_root, project, collection, versions, sources)
+    except gallery.GalleryError as e:
+        raise HTTPException(404, str(e))
+
+
+@app.get("/api/gallery/file")
+async def gallery_file(project: str, id: int, size: int = 0):
+    try:
+        path = await asyncio.to_thread(gallery.file_path, H.settings.projects_root, project, id)
+    except gallery.GalleryError as e:
+        raise HTTPException(404, str(e))
+    if not path.is_file():
+        raise HTTPException(404, "file missing on disk")
+    if size:
+        pdir = gallery.project_dir(H.settings.projects_root, project)
+        path = await asyncio.to_thread(gallery.thumb, path, pdir / "media" / "thumbs", str(id), min(max(size, 64), 2048))
+    return FileResponse(path, headers={"Cache-Control": "no-cache"})
 
 
 class RefIn(BaseModel):

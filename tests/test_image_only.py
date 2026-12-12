@@ -14,6 +14,7 @@ from harness.core import DEFAULT_PROJECT_SETTINGS, Harness, HarnessError
 from harness.db import models as m
 from harness.db.project import Project
 from harness.llm import roles
+from harness.render import caption
 from harness.llm.agent import Director
 from harness.llm.client import Reply
 from harness.llm.tools import IMAGE_TOOL_NAMES, TOOLS, ToolBox, tools_for
@@ -405,6 +406,59 @@ def test_accepted_change_sticks_for_later_revisions(pipeline, monkeypatch):
         assert "make her an orb" not in calls[0]["intent"]
         assert "overrides the above): make her an orb" in calls[1]["intent"]
         assert "overrides the above): make her an orb" in p.written[-1]["description"]
+        await p.h.close_project()
+    asyncio.run(go())
+
+
+def test_a_revision_keeps_the_pages_text(pipeline, monkeypatch):
+    async def go():
+        p = pipeline
+        await p.h.create_project("Comic", image_only=True)
+        flush = p.capture()
+
+        async def render(wv, graph, params, *, dest_dir, tag, server, on_progress=None):
+            img = Path(dest_dir) / f"{tag}_{len(p.runs)}.png"
+            Image.new("RGB", (640, 360), (10 * len(p.runs), 0, 0)).save(img)   # each render a different colour
+            p.runs.append(params)
+            return SimpleNamespace(outputs={"image": [img]})
+        monkeypatch.setattr(p.h.runner, "render", render)
+        ref_id, _ = p.h.create_reference("Page 1", "concept", "A girl and a ghost cat")
+        await flush()
+        p.h.add_text(ref_id, "Whiskers was gone.", "top-left")
+        await flush()
+        p.h.add_text(ref_id, "KAI: Hi!", "bottom-right", "speech")
+        await flush()
+
+        def current():
+            with p.h.p().session() as s:
+                v = s.get(m.RefVersion, s.get(m.Reference, ref_id).current_version_id)
+                clean = s.get(m.FileRec, v.params["clean_file_id"])
+                return v, Image.open(p.h.p().abspath(clean)).getpixel((300, 180))
+        p.h.revise_reference(ref_id, "make the cat bigger")
+        await flush()
+        v, px = current()
+        assert v.source == "captioned" and px == (10, 0, 0)                   # lettered, on the new render
+        assert {b["position"]: b["text"] for b in v.params["text_boxes"]} == {
+            "top-left": "Whiskers was gone.", "bottom-right": "KAI: Hi!"}
+        # a box that no longer fits its spot is placed again; the others stay put
+        real_free = caption.free_positions
+        monkeypatch.setattr(caption, "free_positions", lambda size, boxes, new:
+                            [q for q in real_free(size, boxes, new) if q != "top-left"])
+
+        async def place(llm, *, image_part, text, style, options):
+            return "top"
+        monkeypatch.setattr(roles, "place_text", place)
+        p.h.revise_reference(ref_id, "night time")
+        await flush()
+        v, px = current()
+        assert px == (20, 0, 0)
+        assert {b["position"]: b["text"] for b in v.params["text_boxes"]} == {
+            "top": "Whiskers was gone.", "bottom-right": "KAI: Hi!"}
+        # variations don't become current, so they aren't lettered
+        before = v.id
+        p.h.make_variations(ref_id, 1)
+        await flush()
+        assert current()[0].id == before
         await p.h.close_project()
     asyncio.run(go())
 

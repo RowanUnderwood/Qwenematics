@@ -17,7 +17,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterator
 
-from sqlalchemy import event
+from sqlalchemy import event, inspect, text
 from sqlmodel import Session, SQLModel, create_engine, func, select
 
 from . import models as m
@@ -36,6 +36,35 @@ def next_id(s: Session, model) -> int:
     row.value = str(nid)
     s.add(row)
     return nid
+
+
+def add_missing_columns(engine) -> list[str]:
+    """ALTER TABLE ADD COLUMN for model columns an older project.db lacks. Only additive and
+    only for columns with a scalar default or NULL, so older code can still open the DB."""
+    insp = inspect(engine)
+    added = []
+    with engine.begin() as conn:
+        for table in SQLModel.metadata.sorted_tables:
+            if not insp.has_table(table.name):
+                continue
+            have = {c["name"] for c in insp.get_columns(table.name)}
+            for col in table.columns:
+                if col.name in have:
+                    continue
+                default = col.default.arg if col.default is not None and not callable(col.default.arg) else None
+                if default is None and not col.nullable:
+                    raise RuntimeError(f"can't add column {table.name}.{col.name}: no default")
+                ddl = f'ALTER TABLE "{table.name}" ADD COLUMN "{col.name}" {col.type.compile(engine.dialect)}'
+                if isinstance(default, bool):
+                    default = int(default)
+                if default is not None:
+                    lit = str(default).replace("'", "''")
+                    ddl += f" NOT NULL DEFAULT '{lit}'" if isinstance(default, str) else f" NOT NULL DEFAULT {default!r}"
+                conn.execute(text(ddl))
+                if col.index:
+                    conn.execute(text(f'CREATE INDEX IF NOT EXISTS "ix_{table.name}_{col.name}" ON "{table.name}" ("{col.name}")'))
+                added.append(f"{table.name}.{col.name}")
+    return added
 
 
 def slugify(name: str) -> str:
@@ -82,6 +111,7 @@ class Project:
             raise FileNotFoundError(f"no project.db in {root}")
         p = cls(Path(root))
         SQLModel.metadata.create_all(p.engine)      # adds tables introduced since creation
+        add_missing_columns(p.engine)                # ... and columns, which create_all doesn't
         return p
 
     @staticmethod

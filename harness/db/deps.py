@@ -141,6 +141,10 @@ def ref_delete_plan(s: Session, ref_id: int, cascade: bool = False) -> DeletePla
             plan.rows.append(slot)
         else:
             plan.blocked_by.append(f"waiting in shot '{shot.title or shot.id}' slot {slot.slot}")
+    pages = s.exec(select(m.ComicPage).where(m.ComicPage.ref_id == ref_id)).all()
+    if pages:
+        plan.rows += pages                  # a comic just loses the page; not a reason to block
+        plan.summary.append(f"  removes it from {len(pages)} comic page(s)")
     plan.rows.append(ref)
     plan.summary.insert(0, f"reference '{ref.name}'")
     return plan

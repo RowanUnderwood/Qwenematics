@@ -12,6 +12,7 @@ from sqlmodel import select
 
 from ..db import deps
 from ..db import models as m
+from ..render import caption
 
 KINDS = ["character", "character_closeup", "location", "establishing", "prop", "first_frame", "concept"]
 IMAGE_KINDS = [k for k in KINDS if k != "first_frame"]
@@ -78,8 +79,11 @@ _SHARED = {t["function"]["name"]: t for t in TOOLS}
 RENDER_NOTE = "You won't be told when it finishes. Tell the user it's rendering and end your turn; don't promise to check it."
 REVIEW_NOTE = ("When it finishes you'll be shown it and asked for a short comment. Tell the user it's rendering "
                "and end your turn; don't call job_status to wait for it.")
+FINISH_NOTE = ("Do the rest of the request in this turn first: add_text and comic add_pages work on images still "
+               "rendering. You can't act when the render finishes.")
 IMAGE_TOOL_NAMES = {"search_references", "get_reference", "create_reference", "revise_reference",
-                    "make_variations", "view", "job_status", "ask_user"}
+                    "make_variations", "add_text", "comic", "view", "job_status", "ask_user"}
+COMIC_ACTIONS = ["create", "add_pages", "remove_page", "reorder", "rename", "list"]
 
 
 def _image_tools(aspects: list[str] | None) -> list[dict]:
@@ -105,6 +109,29 @@ def _image_tools(aspects: list[str] | None) -> list[dict]:
                                "likes. It can't add anything missing: use revise_reference for that. Results are new "
                                "versions; its current version stays until the user picks another.", {
             "ref_id": {"type": "integer"}, "count": {"type": "integer", "description": "1-8"}}, ["ref_id"]),
+        _fn("add_text", "Letter a caption box or speech balloon onto an image (a new version; the clean render is kept). "
+                        "Use it for comic narration and dialogue instead of asking Krea for words. Leave position "
+                        "out: you look at the finished panel and place the box where it covers nothing important. "
+                        "One box per position: calling it with a box's position replaces that box, and empty text "
+                        "removes it (comic list shows each box's position). To move a box, send the same text with the new "
+                        "position (or auto): the old box goes. Revisions keep the text. You can call it right after "
+                        "create_reference: it waits for the render.", {
+            "ref_id": {"type": "integer"},
+            "text": {"type": "string", "description": "The exact words, at most about 25. Dialogue as 'NAME: line'."},
+            "position": {"type": "string", "enum": [caption.AUTO, *caption.POSITIONS],
+                         "description": "Default auto. Name one only to replace or remove a box, or when the user asks."},
+            "style": {"type": "string", "enum": ["caption", "speech"], "description": "caption = narration box, speech = balloon"}},
+            ["ref_id", "text"]),
+        _fn("comic", "Manage comics: ordered lists of images, one per page. Add pages right after create_reference; "
+                      "they needn't be finished.", {
+            "action": {"type": "string", "enum": COMIC_ACTIONS},
+            "comic_id": {"type": "integer", "description": "Optional when the project has one comic."},
+            "title": {"type": "string", "description": "For create and rename."},
+            "ref_ids": {"type": "array", "items": {"type": "integer"},
+                        "description": "add_pages: images to add, in order. reorder: every page's ref_id in the new order."},
+            "ref_id": {"type": "integer", "description": "remove_page: the page's image."},
+            "after_ref_id": {"type": "integer", "description": "add_pages: insert after this page (default: at the end)."}},
+            ["action"]),
         _fn("view", "Look at an image yourself. It is attached to your next turn only.", {
             "item": {"type": "string", "description": "'ref:<ref_id>'"}}, ["item"]),
         _SHARED["job_status"],
@@ -125,7 +152,7 @@ class ToolBox:
         self.asked: str | None = None
         self.image_only = harness.image_only()
         self.handlers: dict[str, Callable[..., Awaitable[Any] | Any]] = {
-            n: getattr(self, "t_" + n) for n in (*_SHARED, "make_variations")}
+            n: getattr(self, "t_" + n) for n in (*_SHARED, "make_variations", "add_text", "comic")}
 
     async def run(self, name: str, args: dict) -> str:
         fn = self.handlers.get(name)
@@ -182,7 +209,8 @@ class ToolBox:
         return {"ref_id": ref_id, "job_id": job, "status": "rendering - it can be assigned to shots once it finishes"}
 
     def _note(self) -> str:
-        return REVIEW_NOTE if self.h.auto_review() else RENDER_NOTE
+        note = REVIEW_NOTE if self.h.auto_review() else RENDER_NOTE
+        return f"{FINISH_NOTE} {note}" if self.image_only else note
 
     def _busy_render(self, ref_id) -> dict | None:
         j = self.h.active_ref_render(ref_id)
@@ -293,6 +321,33 @@ class ToolBox:
         if rendering:
             out["note"] = "it will start once these references finish rendering: " + ", ".join(n for _, n in rendering)
         return out
+
+    # ---------------------------------------------------------------- comics
+    def t_add_text(self, ref_id, text, position=caption.AUTO, style="caption"):
+        job = self.h.add_text(ref_id, text, position, style)
+        return {"job_id": job, "status": "lettering queued; it is applied as soon as the image is rendered"}
+
+    def t_comic(self, action, comic_id=None, title=None, ref_ids=None, ref_id=None, after_ref_id=None):
+        h = self.h
+        if action == "create":
+            return {"comic_id": h.comic_create(title or "")}
+        if action == "list":
+            return {"comics": [{"comic_id": c["comic_id"], "title": c["title"],
+                                "pages": [{"ref_id": p["ref_id"], "name": p["name"], "text": p["text"]} for p in c["pages"]]}
+                               for c in h.comics()]}
+        if action == "add_pages":
+            if not ref_ids:
+                return {"error": "give ref_ids"}
+            return {"ok": True, "comic_id": h.comic_add_pages(comic_id, [int(x) for x in ref_ids], after_ref_id)}
+        if action == "remove_page":
+            return {"ok": True, "comic_id": h.comic_remove_page(comic_id, int(ref_id))}
+        if action == "reorder":
+            h.comic_reorder(comic_id, [int(x) for x in ref_ids or []])
+            return {"ok": True}
+        if action == "rename":
+            h.comic_rename(comic_id, title or "")
+            return {"ok": True}
+        return {"error": f"unknown action {action}"}
 
     # ---------------------------------------------------------------- misc
     def t_view(self, item):

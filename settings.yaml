@@ -37,6 +37,8 @@ llm:
     critic: low
     director: low
     review: low                  # auto-review of finished renders (watches the clip)
+    mister: none                 # MiSTer mode: screenshot -> Krea prompt in one call (speed matters)
+    place_text: none             # comics: where a text box covers the least (one look at the panel)
   summarize_at: 0.6              # fraction of the context window
   backend: local                 # local (Ninfer, above) | remote; the Settings tab switches it
   remote:                        # llama.cpp on the LAN; GUI edits of url/model override these
@@ -69,6 +71,15 @@ power:                           # caps so three GPUs can render at once on the 
   restore_after_s: 60            # stock limits again after this long with fewer than three busy (gaps between images stay capped)
 
 projects_root: projects
+
+mister:                          # MiSTer Inspired mode: screenshots over SSH (see MISTER_SSH_ACCESS.md)
+  ssh_config: "C:/Users/rowan/Documents/ChatGPT/MiSTer assistance/.ssh-mister/config"   # read-only; hosts come from it
+  default_aspect: "4:3"          # how a host's screen shows the core's raw frame
+  connect_timeout_s: 8
+  hosts:
+    mister-assist: {label: "Arcade cabinet", aspect: "4:3"}
+    mister-second: {label: "TATE CRT", aspect: "3:4"}
+    mister-superstation: {label: "SuperStation", aspect: "4:3"}
 
 # Machine profiles, merged over everything above. Picked by env QWENEMATICS_PROFILE, else the
 # Settings tab (state file), else `detect_gpu` matching an nvidia-smi GPU name. "desktop" = no profile.
@@ -110,5 +121,5 @@ profiles:
       thinking_control: template_effort   # Qwen4's template takes off/low/high/xhigh
     gpu_sharing:
       image_on_video_gpu: "off"  # nothing to borrow
-      image_jobs_in_flight: 2    # Basalt runs one request at a time (max-running 1), so more only queues
+      image_jobs_in_flight: 2    # Qwen calls at once from image jobs; Basalt has 4 slots, shared with the director, reviews and lettering
     power: {mode: "off"}         # one GPU: no power budget

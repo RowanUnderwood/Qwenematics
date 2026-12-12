@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from PIL import Image
 from sqlmodel import select
 
 from .comfy.client import ComfyClient
@@ -31,9 +32,11 @@ from .power import PowerBudget
 from .jobs.queue import JobCtx, JobQueue
 from . import styles
 from .llm import media, roles
+from .render import caption
 from .llm.client import LLM
 
 log = logging.getLogger(__name__)
+PLACE_TEXT_TIMEOUT_S = 45
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 IMAGE_WF, VIDEO_WF = "krea2", "minimax_h3"
@@ -68,6 +71,7 @@ class Harness:
         self.project: Project | None = None
         self.queue: JobQueue | None = None
         self.picks: dict[int, tuple[asyncio.Event, list]] = {}    # job id -> (event, [chosen render id])
+        self.mister_session = None                                # mister_mode.MisterSession while one runs
         self.krea_on_video: list[str] = ["video server not checked yet"]   # problems running Krea there
         g = s.gpu_sharing
         self.extra = [n for n, c in s.servers.items() if c.get("role") == "extra"]
@@ -248,11 +252,53 @@ class Harness:
         self.queue.start()
 
     async def close_project(self):
+        await self.mister_stop("the project was closed")
         if self.queue:
             await self.queue.stop()
         if self.project:
             self.project.close()
         self.project, self.queue = None, None
+
+    # ------------------------------------------------------------ MiSTer Inspired mode
+    MISTER_META = "mister"
+
+    def mister_prefs(self) -> dict:
+        """The project's MiSTer panel choices (own Meta row: settings saves/resets replace the settings blob)."""
+        with self.p().session() as s:
+            row = s.get(m.Meta, self.MISTER_META)
+        prefs = {"host": None, "preset": "faithful", "instructions": roles.MISTER_PRESETS["faithful"], "in_flight": 2,
+                 "skip_unchanged": True, "scaled": False}
+        return {**prefs, **(json.loads(row.value) if row else {})}
+
+    def set_mister_prefs(self, prefs: dict):
+        keep = {k: prefs[k] for k in ("host", "preset", "instructions", "in_flight", "skip_unchanged", "scaled") if k in prefs}
+        with self.p().session() as s:
+            s.merge(m.Meta(key=self.MISTER_META, value=json.dumps({**self.mister_prefs(), **keep})))
+
+    def mister_status(self) -> dict:
+        return self.mister_session.status() if self.mister_session else {"state": "idle"}
+
+    async def mister_start(self, host: str, instructions: str, in_flight: int = 2, skip_unchanged: bool = True,
+                           scaled: bool = False) -> dict:
+        from .mister_mode import MisterSession
+        if not self.image_only():
+            raise HarnessError("MiSTer mode adds images to an image-only project: open or create one first")
+        if self.mister_session and self.mister_session.state in ("starting", "running"):
+            raise HarnessError(f"a MiSTer session on {self.mister_session.host} is already running")
+        wv = self.registry.get(IMAGE_WF)
+        if not wv.usable:
+            raise HarnessError(f"{wv.key} is not usable: {wv.problems[:3]}")
+        self.set_mister_prefs({"host": host, "instructions": instructions, "in_flight": in_flight,
+                               "skip_unchanged": skip_unchanged, "scaled": scaled})
+        self.mister_session = MisterSession(self, host, instructions, in_flight, skip_unchanged, scaled)
+        self.mister_session.start()
+        return self.mister_status()
+
+    async def mister_stop(self, reason: str = "stopped") -> dict:
+        sess = self.mister_session
+        if sess and sess.state in ("starting", "running"):
+            await sess.stop(reason)
+        return self.mister_status()
 
     def p(self) -> Project:
         if self.project is None:
@@ -387,11 +433,12 @@ class Harness:
         return {"ref_id": ref.id, "name": ref.name, "kind": ref.kind, "tags": ref.tags,
                 "description": ref.description, "current_version": v.id if v else None,
                 "version_n": v.n if v else None, "caption": v.caption if v else "",
-                "file_id": v.file_id if v else None,
+                "file_id": v.file_id if v else None, "collection": ref.collection, "created": ref.created,
                 "used_in_shots": sorted({x["shot_id"] for x in imp.shots})}
 
     def create_reference(self, name: str, kind: str, description: str, tags: list[str] | None = None,
-                         render: bool = True, enhance: bool = True, aspect: str | None = None) -> tuple[int, int | None]:
+                         render: bool = True, enhance: bool = True, aspect: str | None = None,
+                         collection: str = "") -> tuple[int, int | None]:
         """With enhance off, `description` is the exact Krea prompt (Qwen doesn't rewrite it).
         `aspect` overrides the kind's frame, in image-only projects only."""
         if self.image_only():
@@ -401,7 +448,7 @@ class Harness:
         else:
             aspect = None
         with self.p().session() as s:
-            ref = m.Reference(name=name, kind=kind, description=description, tags=tags or [])
+            ref = m.Reference(name=name, kind=kind, description=description, tags=tags or [], collection=collection)
             s.add(ref)
             s.flush()
             ref_id = ref.id
@@ -470,6 +517,250 @@ class Harness:
                                   lambda ctx: self._ref_job(ctx, ref_id, None, prompt, False, fresh_seed=True, make_current=False),
                                   {"ref_id": ref_id, "name": name, "change": "variation"}) for _ in range(count)]
 
+    # ------------------------------------------------------------ comic text
+    def add_text(self, ref_id: int, text: str, position: str = caption.AUTO, style: str = "caption") -> int:
+        """Image-only: burn a caption box or speech balloon onto the image as a new current
+        version. One box per position (3x3 grid); empty text removes that box. "auto": Qwen
+        looks at the panel and picks a free spot. Always drawn from the clean render, so edits
+        never stack text."""
+        if not self.image_only():
+            raise HarnessError("text boxes are only available in image-only projects")
+        position = caption.canon(position or caption.AUTO)
+        if position == caption.AUTO and not text.strip():
+            raise HarnessError("give the position of the box to remove")
+        try:                                                        # validate now, not in the job
+            caption.normalize([{"text": text, "position": "top" if position == caption.AUTO else position, "style": style}])
+        except ValueError as e:
+            raise HarnessError(str(e)) from None
+        with self.p().session() as s:
+            ref = s.get(m.Reference, ref_id)
+            if ref is None:
+                raise HarnessError(f"no image {ref_id}")
+            name, ready = ref.name, bool(ref.current_version_id)
+        if not ready and self.active_ref_render(ref_id) is None:
+            raise HarnessError(f"'{name}' has no image and none is rendering")
+        return self.queue.submit("add_text", "local", lambda ctx: self._text_job(ctx, ref_id, text, position, style),
+                                 {"ref_id": ref_id, "name": name, "change": f"text {position}"})
+
+    async def _text_job(self, ctx: JobCtx, ref_id: int, text: str, position: str, style: str) -> dict:
+        proj = self.p()
+        # Lettering asked for while the image renders waits for it. A revision counts too: lettering the
+        # old version now would be replaced, text and all, when the revision finishes.
+        while self.active_ref_render(ref_id) is not None:
+            ctx.progress(None, "waiting for the image to render")
+            await asyncio.sleep(2)
+            ctx.check()
+        with proj.session() as s:
+            if not s.get(m.Reference, ref_id).current_version_id:
+                raise HarnessError("the image's render failed, so there's nothing to letter")
+        clean, existing = self._lettering(ref_id)
+        # The same words again are a move (Qwen re-sends a box to shift it), not a second box.
+        moved = {b["position"] for b in existing if _words(b["text"]) == _words(text)} if text.strip() else set()
+        existing = [b for b in existing if b["position"] not in moved]
+        if position == caption.AUTO:
+            position = await self._place_text(ctx, clean, existing, text, style, avoid=moved)
+        boxes = caption.normalize(existing + [{"text": text, "position": position, "style": style}])
+        vid, fid = await self._save_lettering(ref_id, boxes)
+        return {"ref_id": ref_id, "version_id": vid, "file_id": fid, "boxes": len(boxes), "position": position}
+
+    def _lettering(self, ref_id: int) -> tuple[Path, list[dict]]:
+        """The current version's clean render and its text boxes."""
+        proj = self.p()
+        with proj.session() as s:
+            cur = s.get(m.RefVersion, s.get(m.Reference, ref_id).current_version_id)
+            p = cur.params or {}
+            clean_rec = s.get(m.FileRec, p.get("clean_file_id") or cur.file_id)
+            if clean_rec is None:
+                raise HarnessError("the image file is gone")
+            return proj.abspath(clean_rec), caption.normalize(list(p.get("text_boxes") or []))
+
+    async def _save_lettering(self, ref_id: int, boxes: list[dict]) -> tuple[int, int]:
+        """Draw `boxes` (all of them) on the current version's clean render as a new current version."""
+        proj = self.p()
+        clean, _ = self._lettering(ref_id)
+        stamp = int(time.time() * 1000)
+        # The new version owns a copy of the clean render, so deleting older versions can't break later edits.
+        clean_copy = proj.media("refs") / f"ref{ref_id}_clean_{stamp}{clean.suffix}"
+        await asyncio.to_thread(shutil.copy2, clean, clean_copy)
+        dest = None
+        if boxes:
+            dest = proj.media("refs") / f"ref{ref_id}_text_{stamp}.png"
+            await asyncio.to_thread(caption.caption_image, clean, dest, boxes)
+        with proj.session() as s:
+            ref = s.get(m.Reference, ref_id)
+            base = s.get(m.RefVersion, ref.current_version_id)
+            p = dict(base.params or {})
+            params = {k: v for k, v in p.items() if k not in ("text_boxes", "clean_file_id", "base_source")}
+            orig_source = p.get("base_source") or base.source
+            keep = proj.register_file(s, clean_copy, "source" if boxes else "image", "ref_version")
+            shown = proj.register_file(s, dest, "image", "ref_version") if dest else keep
+            if boxes:
+                params.update(text_boxes=boxes, clean_file_id=keep.id, base_source=orig_source)
+            n = 1 + max([v.n for v in s.exec(select(m.RefVersion).where(m.RefVersion.ref_id == ref_id)).all()] or [0])
+            v = m.RefVersion(id=next_id(s, m.RefVersion), ref_id=ref_id, n=n, file_id=shown.id,
+                             source="captioned" if boxes else orig_source,
+                             prompt=base.prompt, params=params, workflow=base.workflow, seed=base.seed,
+                             caption=base.caption, parent_id=base.id, critic=base.critic)
+            s.add(v)
+            s.flush()
+            for f in {keep.id: keep, shown.id: shown}.values():
+                f.owner_id = v.id
+                s.add(f)
+            ref.current_version_id = v.id
+            s.add(ref)
+            vid, fid = v.id, v.file_id
+        bus.publish("reference", id=ref_id)
+        bus.publish("comic", id=None)
+        return vid, fid
+
+    async def _carry_text(self, ctx: JobCtx, ref_id: int, boxes: list[dict]) -> int:
+        """A revision of a lettered image: letter the new render with the old boxes. A box keeps its
+        spot unless it no longer fits there (another frame, or a box placed before it took the room);
+        then it's placed again like an auto box. Returns the lettered version's id."""
+        clean, _ = self._lettering(ref_id)
+        with Image.open(clean) as im:
+            size = im.size
+        kept: list[dict] = []
+        for b in boxes:
+            if b["position"] not in caption.free_positions(size, kept, b):
+                b = {**b, "position": await self._place_text(ctx, clean, kept, b["text"], b["style"])}
+            kept.append(b)
+        vid, _ = await self._save_lettering(ref_id, caption.normalize(kept))
+        return vid
+
+    async def _place_text(self, ctx: JobCtx, clean: Path, existing: list[dict], text: str, style: str,
+                          avoid: set[str] = frozenset()) -> str:
+        """Where a new box goes: a spot it fits without touching other text, chosen by Qwen from
+        the panel (with the existing boxes drawn in); the least detailed spot if Qwen can't."""
+        new = {"text": text, "style": style}
+        with Image.open(clean) as im:
+            im = im.convert("RGB")
+        used = {b["position"] for b in existing}
+        options = caption.free_positions(im.size, existing, new) or [q for q in caption.POSITIONS if q not in used]
+        options = [q for q in options if q not in avoid] or options      # a moved box goes somewhere else
+        if not options:
+            raise HarnessError("every position on this image already has text")
+        if len(options) == 1:
+            return options[0]
+        shown = im.copy()
+        for b in existing:
+            caption.draw_box(shown, b)
+        ctx.progress(None, "Qwen is choosing where the text goes")
+        try:
+            part, _ = media.image_part_from(shown)
+            # Bounded: a sleeping Qwen host would otherwise hold the local lane for the client's 900 s timeout.
+            return await asyncio.wait_for(roles.place_text(self.llm, image_part=part, text=text, style=style,
+                                                           options=options), PLACE_TEXT_TIMEOUT_S)
+        except Exception as e:                 # Qwen down, slow or a bad answer: lettering still happens
+            log.warning("text placement by Qwen failed (%s); using the quietest spot", e)
+            return caption.quietest(im, new, options)
+
+    # ------------------------------------------------------------ comics
+    def _comic(self, s, comic_id: int | None) -> m.Comic:
+        if comic_id is None:
+            comics = s.exec(select(m.Comic).order_by(m.Comic.id)).all()
+            if len(comics) == 1:
+                return comics[0]
+            raise HarnessError("give comic_id" if comics else "there's no comic yet: create one first")
+        c = s.get(m.Comic, comic_id)
+        if c is None:
+            raise HarnessError(f"no comic {comic_id}")
+        return c
+
+    def _require_comics(self):
+        if not self.image_only():
+            raise HarnessError("comics are only available in image-only projects")
+
+    def comic_create(self, title: str) -> int:
+        self._require_comics()
+        with self.p().session() as s:
+            c = m.Comic(title=(title or "").strip() or "Untitled comic")
+            s.add(c)
+            s.flush()
+            cid = c.id
+        bus.publish("comic", id=cid)
+        return cid
+
+    def comic_rename(self, comic_id: int, title: str):
+        with self.p().session() as s:
+            c = self._comic(s, comic_id)
+            c.title = (title or "").strip() or c.title
+            s.add(c)
+        bus.publish("comic", id=comic_id)
+
+    def comic_delete(self, comic_id: int):
+        """Deletes the comic and its page list, never the images."""
+        with self.p().session() as s:
+            c = self._comic(s, comic_id)
+            for pg in s.exec(select(m.ComicPage).where(m.ComicPage.comic_id == c.id)).all():
+                s.delete(pg)
+            s.flush()
+            s.delete(c)
+        bus.publish("comic", id=comic_id, deleted=True)
+
+    def comics(self) -> list[dict]:
+        with self.p().session() as s:
+            out = []
+            for c in s.exec(select(m.Comic).order_by(m.Comic.id)).all():
+                pages = s.exec(select(m.ComicPage).where(m.ComicPage.comic_id == c.id).order_by(m.ComicPage.order)).all()
+                items = []
+                for pg in pages:
+                    ref = s.get(m.Reference, pg.ref_id)
+                    v = s.get(m.RefVersion, ref.current_version_id) if ref and ref.current_version_id else None
+                    items.append({"page_id": pg.id, "ref_id": pg.ref_id, "name": ref.name if ref else "?",
+                                  "file_id": v.file_id if v else None, "version_id": v.id if v else None,
+                                  "text": [f"{b['position']}: {b['text']}" for b in (v.params or {}).get("text_boxes", [])] if v else []})
+                out.append({"comic_id": c.id, "title": c.title, "pages": items})
+        return out
+
+    def comic_add_pages(self, comic_id: int | None, ref_ids: list[int], after_ref_id: int | None = None) -> int:
+        """Append pages (or insert them after the page showing after_ref_id). An image already in the
+        comic is moved instead of added twice."""
+        self._require_comics()
+        with self.p().session() as s:
+            c = self._comic(s, comic_id)
+            pages = s.exec(select(m.ComicPage).where(m.ComicPage.comic_id == c.id).order_by(m.ComicPage.order)).all()
+            for rid in ref_ids:
+                if s.get(m.Reference, rid) is None:
+                    raise HarnessError(f"no image {rid}")
+            keep = [pg for pg in pages if pg.ref_id not in ref_ids]
+            idx = len(keep)
+            if after_ref_id is not None:
+                pos = next((i for i, pg in enumerate(keep) if pg.ref_id == after_ref_id), None)
+                if pos is None:
+                    raise HarnessError(f"image {after_ref_id} is not a page of this comic")
+                idx = pos + 1
+            moved = {pg.ref_id: pg for pg in pages if pg.ref_id in ref_ids}
+            new = [moved.get(rid) or m.ComicPage(comic_id=c.id, ref_id=rid) for rid in dict.fromkeys(ref_ids)]
+            for i, pg in enumerate(keep[:idx] + new + keep[idx:]):
+                pg.order = float(i)
+                s.add(pg)
+            cid = c.id
+        bus.publish("comic", id=cid)
+        return cid
+
+    def comic_remove_page(self, comic_id: int | None, ref_id: int) -> int:
+        with self.p().session() as s:
+            c = self._comic(s, comic_id)
+            pg = s.exec(select(m.ComicPage).where(m.ComicPage.comic_id == c.id, m.ComicPage.ref_id == ref_id)).first()
+            if pg is None:
+                raise HarnessError(f"image {ref_id} is not a page of this comic")
+            s.delete(pg)
+            cid = c.id
+        bus.publish("comic", id=cid)
+        return cid
+
+    def comic_reorder(self, comic_id: int, ref_ids: list[int]):
+        with self.p().session() as s:
+            c = self._comic(s, comic_id)
+            pages = {pg.ref_id: pg for pg in s.exec(select(m.ComicPage).where(m.ComicPage.comic_id == c.id)).all()}
+            if set(ref_ids) != set(pages):
+                raise HarnessError("the new order must list every page exactly once")
+            for i, rid in enumerate(ref_ids):
+                pages[rid].order = float(i)
+                s.add(pages[rid])
+        bus.publish("comic", id=comic_id)
+
     def import_reference_file(self, src: Path, name: str, kind: str, description: str = "",
                               ref_id: int | None = None) -> int:
         """A user-supplied image becomes a reference version (source=uploaded)."""
@@ -498,7 +789,11 @@ class Harness:
 
     async def _ref_job(self, ctx: JobCtx, ref_id: int, change: str | None, user_prompt: str | None = None,
                        enhance: bool = True, aspect: str | None = None, fresh_seed: bool = False,
-                       make_current: bool = True) -> dict:
+                       make_current: bool = True, given_caption: dict | None = None, quiet: bool = False,
+                       source_file_id: int | None = None, source: str = "generated") -> dict:
+        """`given_caption` ({caption, tags}) skips the caption call. `quiet` posts no chat
+        event and no auto-review (MiSTer mode makes one image every few seconds).
+        `source_file_id` is the picture this one was made from (a MiSTer screenshot)."""
         proj = self.p()
         wv = self.registry.get(IMAGE_WF)
         if not wv.usable:
@@ -569,6 +864,8 @@ class Harness:
                 tm["render_s"] += time.monotonic() - t0
             self.queue.on_cancel.pop(ctx.job_id, None)
             params["_server"] = server
+            if source_file_id:
+                params["source_file_id"] = source_file_id
             img = res.outputs["image"][0]
             crit: dict = {}
             if rounds > 1:
@@ -582,11 +879,15 @@ class Harness:
                 f = proj.register_file(s, img, "image", "ref_version")
                 v = m.RefVersion(id=next_id(s, m.RefVersion), ref_id=ref_id, n=n, file_id=f.id, prompt=prompt,
                                  params=_jsonable(params), workflow=wv.key, seed=params.get("seed"), critic=crit,
-                                 parent_id=base.id if base else None)
+                                 parent_id=base.id if base else None, source=source)
                 s.add(v)
                 s.flush()
                 f.owner_id = v.id
                 s.add(f)
+                src = s.get(m.FileRec, source_file_id) if source_file_id else None
+                if src is not None and src.owner_id is None:     # the screenshot goes when the version goes
+                    src.owner_type, src.owner_id = "ref_version", v.id
+                    s.add(src)
                 vid = v.id
             bus.publish("ref_version", ref_id=ref_id, version_id=vid, score=crit.get("score"))
             score = float(crit.get("score", 0) or 0)
@@ -600,8 +901,11 @@ class Harness:
         with proj.session() as s:
             v = s.get(m.RefVersion, best[1])
             img = proj.abspath(s.get(m.FileRec, v.file_id))
-        part, _ = media.image_part(img, 512)
-        cap = await roles.caption(self.llm, image_part=part, name=name, kind=kind, image_only=image_only)
+        if given_caption is not None:
+            cap = given_caption
+        else:
+            part, _ = media.image_part(img, 512)
+            cap = await roles.caption(self.llm, image_part=part, name=name, kind=kind, image_only=image_only)
         with proj.session() as s:
             v = s.get(m.RefVersion, best[1])
             v.caption = cap.get("caption", "")[:400]
@@ -611,27 +915,42 @@ class Harness:
             if cap.get("tags"):
                 ref.tags = sorted(set(ref.tags) | {str(t).lower() for t in cap["tags"]})[:12]
             old_current = ref.current_version_id
+            old = s.get(m.RefVersion, old_current) if old_current and image_only and make_current else None
+            carry = list((old.params or {}).get("text_boxes") or []) if old else []   # as lettered now, not at the start
             in_use = deps.ref_impact(s, ref_id).shots if old_current and make_current else []
             if make_current and not in_use:
                 ref.current_version_id = v.id       # nothing depends on it yet: just switch
             s.add_all([v, ref])
         result = {"ref_id": ref_id, "version_id": best[1], "score": best[0], "change_missing": change_missing,
                   **{k: round(v, 1) for k, v in tm.items()}}
+        if carry and not in_use:                    # a lettered page keeps its words through a revision
+            ctx.progress(0.98, "lettering the new version")
+            try:
+                result["version_id"] = await self._carry_text(ctx, ref_id, carry)
+                result["clean_version_id"] = best[1]
+            except HarnessError as e:
+                log.warning("couldn't carry the text onto %s: %s", name, e)
+                result["text_lost"] = str(e)
         if in_use:
             result["needs_decision"] = {"shots": in_use, "message":
                 f"'{name}' is used by {len(in_use)} shot(s). Choose which shots switch to the new version."}
             bus.publish("ref_impact", ref_id=ref_id, version_id=best[1], shots=in_use)
         bus.publish("reference", id=ref_id)
         with proj.session() as s:
-            fid = s.get(m.RefVersion, best[1]).file_id
+            fid = s.get(m.RefVersion, result["version_id"]).file_id
+        result["file_id"] = fid
+        if quiet:
+            return result
         note = f"{'Image' if image_only else 'Reference'} '{name}' ready" + (f" (critic {best[0]:.0f}/10)" if best[0] else "")
         if change_missing:
             note += f" - the requested change still isn't visible after {i + 1} attempt(s)"
         if in_use:
             note += f" - used in {len(in_use)} shot(s): choose which switch to it in the References tab"
-        self.chat_event(note, [{"type": "ref_version", "id": best[1], "ref_id": ref_id, "file_id": fid,
+        if "text_lost" in result:
+            note += f" - its text couldn't be put back ({result['text_lost']})"
+        self.chat_event(note, [{"type": "ref_version", "id": result["version_id"], "ref_id": ref_id, "file_id": fid,
                                 "label": f"{name} v?"}])
-        self._finished({"type": "ref_version", "id": best[1]})
+        self._finished({"type": "ref_version", "id": result["version_id"]})
         return result
 
     def apply_ref_version(self, ref_id: int, version_id: int, shot_ids: list[int] | None) -> list[int]:
@@ -1209,3 +1528,8 @@ def _comfy_progress(ctx: JobCtx, start: float, span: float):
 
 def _jsonable(d: dict) -> dict:
     return json.loads(json.dumps(d, default=str))
+
+
+def _words(text: str) -> str:
+    """A box's words, ignoring case, punctuation and spacing: how a re-sent box is recognised."""
+    return " ".join(re.findall(r"\w+", text.casefold()))

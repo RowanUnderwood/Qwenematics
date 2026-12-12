@@ -49,6 +49,28 @@ Tick **Image only** when creating a project if you just want pictures. It has **
 - **Services:** only the image server and Qwen are needed. The video server is optional, but images render about three times faster on its GPU when it's running.
 - **Upgrading:** **Upgrade to full project** in Settings adds shots, the timeline, the bible and video. It can't be undone.
 
+### Comics
+
+In an image-only project, ask Qwen for a comic, or use **+ New comic** at the top of the Images tab.
+
+- **Pages:** a comic is an ordered list of images, one per page. Drag images onto a comic, or select several and press **+ add**. Click a comic to read it: ←/→ or PgUp/PgDn turn pages, **F** goes fullscreen, and **Edit pages** reorders (drag) or removes them.
+- **Text:** **Text…** (on a card or in the viewer) burns a narration box or speech balloon onto the image, at the top or bottom, as a new version. The clean render is kept, so editing or emptying a box redraws from it. Krea misspells long text, so Qwen keeps words out of the pictures and letters them this way.
+- **No reference images:** Krea can't use one image to make another, so Qwen describes recurring characters in the same words on every page instead of making character sheets.
+- **Font:** Comic Sans Bold, else Arial. Drop a `.ttf` into `assets/fonts/` to use your own.
+
+### MiSTer Inspired mode
+
+The **MiSTer** tab turns a live MiSTer screen into a stream of new images in an image-only project. Each round takes a screenshot over SSH, Qwen describes it as a Krea prompt following your instructions (presets: Faithful, Reimagine, Restyle), and Krea renders it. The newest image stays on screen until the next one is ready, with the transition you pick. **F** = fullscreen, **S** = show the screenshot.
+
+- **Setup:** `settings.yaml` → `mister.ssh_config` points at the shared MiSTer SSH config (see `MISTER_SSH_ACCESS.md` in the WipEout project). Hosts come from that config; `mister.hosts` adds labels and each screen's aspect (the TATE cabinet is 3:4). **Test** is read-only.
+- **On the MiSTer:** it writes only `/tmp/qwen_mister_shot.py` and deletes only the screenshots it took. The SSH options in the config (strict host keys, batch mode) are used as they are.
+- **Speed:** one render per screenshot, with no critic. **At once** sets how many renders run in parallel. A new screenshot is taken only when a render slot frees up, so images stay close to what's on screen. Screens that haven't changed, and the MiSTer menu, are skipped.
+- **Storage:** each session is a collection in the Images tab, and each image keeps its screenshot (deleted with the image). These images don't post chat lines or auto-reviews; the chat gets one summary when the session stops.
+
+### Slideshow
+
+The **Slideshow** tab shows images from every project, one project or one collection, even with no project open: transitions, interval, drift, shuffle, and optionally MiSTer screenshots. Space = pause, ←/→ = step, **F** = fullscreen, **I** = labels.
+
 ## How a clip gets made
 
 ```

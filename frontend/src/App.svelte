@@ -10,14 +10,18 @@
   import Jobs from './components/Jobs.svelte'
   import Settings from './components/Settings.svelte'
   import Lightbox from './components/Lightbox.svelte'
+  import Mister from './components/Mister.svelte'
+  import Slideshow from './components/Slideshow.svelte'
+  import ComicReader from './components/ComicReader.svelte'
   import ImpactDialog from './components/ImpactDialog.svelte'
 
   onMount(start)
 
   const tabs = [
     ['chat', 'Chat'], ['refs', 'Reference images'], ['shots', 'Shots & video'], ['timeline', 'Timeline'],
-    ['bible', 'Story bible'], ['jobs', 'Jobs'], ['settings', 'Settings'],
+    ['bible', 'Story bible'], ['mister', 'MiSTer'], ['slideshow', 'Slideshow'], ['jobs', 'Jobs'], ['settings', 'Settings'],
   ]
+  const NO_PROJECT_TABS = ['settings', 'slideshow']
   const VIDEO_TABS = ['shots', 'timeline', 'bible']
   let menu = $state(false)
   let creating = $state(null)     // new-project dialog: { name, image_only }
@@ -94,7 +98,7 @@
         {@const greyed = imageOnly() && VIDEO_TABS.includes(id)}
         <button class:on={app.tab === id} disabled={greyed} onclick={() => (app.tab = id)}
                 title={greyed ? 'Not available in an image-only project. You can upgrade it in Settings.' : undefined}>
-          {id === 'refs' && imageOnly() ? 'Images' : label}{#if id === 'jobs' && activeJobs}<span class="badge warn">{activeJobs}</span>{/if}
+          {id === 'refs' && imageOnly() ? 'Images' : label}{#if id === 'jobs' && activeJobs}<span class="badge warn">{activeJobs}</span>{/if}{#if id === 'mister' && (app.mister?.state === 'running' || app.mister?.state === 'starting')}<span class="badge ok">live</span>{/if}
         </button>
       {/each}
     </nav>
@@ -111,10 +115,11 @@
   </header>
 
   <main>
-    {#if !app.project && app.tab !== 'settings'}
+    {#if !app.project && !NO_PROJECT_TABS.includes(app.tab)}
       <div class="pad col" style="max-width:520px">
         <h2>Open or create a project</h2>
         <button class="primary" onclick={newProject}>New project…</button>
+        <button onclick={() => (app.tab = 'slideshow')}>Slideshow of every project's images</button>
         {#each app.projects as p}<button onclick={() => openProject(p)}>{p.folder}</button>{/each}
       </div>
     {:else if app.tab === 'chat'}<Chat />
@@ -122,6 +127,8 @@
     {:else if app.tab === 'shots'}<Shots />
     {:else if app.tab === 'timeline'}<Timeline />
     {:else if app.tab === 'bible'}<Bible />
+    {:else if app.tab === 'mister'}<Mister />
+    {:else if app.tab === 'slideshow'}<Slideshow />
     {:else if app.tab === 'jobs'}<Jobs />
     {:else if app.tab === 'settings'}<Settings />
     {/if}
@@ -162,6 +169,7 @@
 {/if}
 
 <Lightbox />
+<ComicReader />
 <ImpactDialog />
 
 <div class="toasts">

@@ -294,4 +294,11 @@ def test_llm_api_lists_and_picks_local_models(harness, monkeypatch):
             await c.put("/api/llm", json={"backend": "remote", "remote_model": "r"})
             r = (await c.get("/api/llm")).json()                 # still listed while Remote is active
             assert r["active"]["model"] == "r" and r["local"]["model"] == "b" and r["local"]["models"] == ["a", "b"]
+            for n in harness.extra:                              # the 4090 ComfyUI is up: Ninfer can't have it
+                async def up():
+                    return True
+                monkeypatch.setattr(harness.clients[n], "alive", up)
+            if harness.extra:
+                r = await c.put("/api/llm", json={"backend": "local"})
+                assert r.status_code == 409 and "stop the" in r.json()["detail"]
     asyncio.run(go())

@@ -25,6 +25,10 @@ export const app = $state({
   toasts: [],
   shutdownSteps: null,
   impact: null,           // pending ref-version decision {ref_id, version_id, shots}
+  comics: [],             // [{comic_id, title, pages: [{ref_id, name, file_id, text}]}]
+  mister: { state: 'idle' },   // MiSTer session status (events 'mister')
+  reader: null,           // comic being read: {comic_id, page}
+  viewList: null,         // ref ids the lightbox's arrows step through (the Images tab's current list)
 })
 
 export const imageOnly = () => app.project?.mode === 'image'
@@ -49,11 +53,28 @@ function soon(key, fn, ms = 250) {
 const pq = () => `p=${encodeURIComponent(app.project?.path || '')}`
 export const fileSrc = (id) => `${fileUrl(id)}?${pq()}`
 export const thumbSrc = (id, size) => `${thumbUrl(id, size)}&${pq()}`
+// Any project's files, open or not (Slideshow tab).
+export const gallerySrc = (project, id, size = 0) =>
+  `/api/gallery/file?project=${encodeURIComponent(project)}&id=${id}${size ? `&size=${size}` : ''}`
 
 export const load = {
   async status(full = false) { app.status = await api.get('/api/status' + (full ? '?full=true' : '')); app.project = app.status.project },
   async projects() { app.projects = await api.get('/api/projects') },
   async refs() { if (app.project) app.refs = await api.get('/api/references') },
+  // One image changed: fetch just it (a MiSTer session adds one every few seconds to a list of thousands).
+  async ref(id) {
+    if (!app.project) return
+    const path = app.project.path
+    let r = null
+    try { r = await api.get(`/api/references/${id}`) } catch {}
+    if (app.project?.path !== path) return
+    const i = app.refs.findIndex((x) => x.ref_id === id)
+    if (!r) { if (i >= 0) app.refs.splice(i, 1) }
+    else if (i >= 0) app.refs[i] = r
+    else app.refs.push(r)
+  },
+  async comics() { if (app.project) app.comics = imageOnly() ? await api.get('/api/comics') : [] },
+  async mister() { if (app.project) app.mister = (await api.get('/api/mister')).status },
   async shots() { if (app.project) app.shots = await api.get('/api/shots') },
   async bible() { if (app.project) app.bible = await api.get('/api/bible') },
   async jobs() { if (app.project) app.jobs = await api.get('/api/jobs') },
@@ -70,9 +91,10 @@ export const load = {
     await load.status()
     await Promise.all([load.projects(), load.workflows()])
     if (app.project) {
-      await Promise.all([load.refs(), load.shots(), load.bible(), load.jobs(), load.chat(), load.psettings(), load.exports()])
+      await Promise.all([load.refs(), load.shots(), load.bible(), load.jobs(), load.chat(), load.psettings(), load.exports(),
+                         load.comics(), load.mister()])
     } else {
-      app.refs = []; app.shots = []; app.bible = []; app.jobs = []; app.chat = []
+      app.refs = []; app.shots = []; app.bible = []; app.jobs = []; app.chat = []; app.comics = []; app.mister = { state: 'idle' }
     }
   },
 }
@@ -109,14 +131,27 @@ function wire(e) {
       soon('jobs', load.jobs)
       if (e.state !== 'running' || e.message) soon('shots', load.shots, 1000)   // live queued/rendering badges
       if (e.state === 'failed') toast(`Job ${e.id} failed: ${e.message}`, 'error')
-      if (e.state === 'done') { soon('refs', load.refs); soon('shots', load.shots); soon('exports', load.exports) }
+      if (e.state === 'done') { soon('shots', load.shots); soon('exports', load.exports) }   // images arrive as 'reference' events
       break
     case 'seedhunt':
       app.seedhunt[e.job_id] = { ...e, until: Date.now() + (e.wait_s || 0) * 1000 }
       soon('shots', load.shots)
       break
-    case 'reference': case 'ref_version':
-      soon('refs', load.refs); soon('shots', load.shots); break
+    case 'reference': case 'ref_version': {
+      const id = e.kind === 'ref_version' ? e.ref_id : e.id
+      if (id == null) soon('refs', load.refs)
+      else soon('ref' + id, () => load.ref(id))
+      if (!imageOnly()) soon('shots', load.shots)
+      soon('comics', load.comics, 400)
+      break
+    }
+    case 'comic':
+      soon('comics', load.comics); break
+    case 'mister': {
+      const { kind, ...st } = e
+      app.mister = st
+      break
+    }
     case 'ref_impact':
       app.impact = { ref_id: e.ref_id, version_id: e.version_id, shots: e.shots }
       soon('refs', load.refs); break
@@ -161,4 +196,28 @@ export function refOf(item) {
   if (item.type === 'ref') return app.refs.find((r) => r.ref_id === item.id) || null
   if (item.type === 'ref_version') return app.refs.find((r) => r.versions?.some((v) => v.id === item.id)) || null
   return null
+}
+
+// Viewer preferences shared by the slideshow, MiSTer and comic stages (kept in this browser).
+const PREF_KEY = 'qw.stage'
+function readPrefs() {
+  try { return JSON.parse(localStorage.getItem(PREF_KEY) || '{}') } catch { return {} }
+}
+export const stagePrefs = $state({ transition: 'crossfade', duration: 900, interval: 6, kenburns: true, ...readPrefs() })
+export function saveStagePrefs() {
+  try { localStorage.setItem(PREF_KEY, JSON.stringify(stagePrefs)) } catch {}
+}
+// Text box spots on a comic page (harness/render/caption.py POSITIONS); auto = Qwen picks a free one.
+export const TEXT_POSITIONS = ['top-left', 'top', 'top-right', 'left', 'center', 'right', 'bottom-left', 'bottom', 'bottom-right']
+export const textPosLabel = (p) => p === 'auto' ? 'auto (Qwen places it)' : p === 'top' ? 'top centre' : p === 'bottom' ? 'bottom centre' : p === 'center' ? 'dead centre' : p
+
+export const TRANSITIONS = [['crossfade', 'Crossfade'], ['zoom', 'Zoom in'], ['slide', 'Slide'],
+  ['fade-black', 'Dip to black'], ['blur', 'Blur'], ['none', 'Cut'], ['random', 'Random']]
+
+// The whole page goes fullscreen (so toasts still show); if the browser refuses, the stage just fills the window.
+export async function enterFullscreen() {
+  try { await document.documentElement.requestFullscreen() } catch {}
+}
+export function leaveFullscreen() {
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {})
 }
