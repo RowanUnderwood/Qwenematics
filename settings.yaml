@@ -38,6 +38,7 @@ llm:
     director: low
     review: low                  # auto-review of finished renders (watches the clip)
     mister: none                 # MiSTer mode: screenshot -> Krea prompt in one call (speed matters)
+    reimagine: none              # Reimagine mode: a video frame -> Krea prompt in one call
     place_text: none             # comics: where a text box covers the least (one look at the panel)
   summarize_at: 0.6              # fraction of the context window
   backend: local                 # local (Ninfer, above) | remote; the Settings tab switches it

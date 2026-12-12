@@ -31,6 +31,8 @@ HISTORY_TOOL_TURNS = 6            # how many recent tool-using turns keep their 
 HISTORY_ARG_CHARS = 300           # long strings in those calls are cut to this
 HISTORY_RESULT_CHARS = 200
 RENDER_TOOLS = {"create_reference", "revise_reference", "make_variations", "render_shot"}
+STREAM_SOURCES = {"mister": "MiSTer", "reimagine": "Reimagine"}   # live-session tag -> collection prefix: not listed
+STREAM_JOB_KINDS = {"mister_image", "reimagine_image"}
 TOOLS_MARKER = re.compile(r"\s*\[tools used:[^\]]*\]")     # older replies copied this from a former history format
 RENDER_CLAIM = re.compile(r"\b(rendering|re-?queued|queued)\b", re.I)
 
@@ -96,12 +98,13 @@ class Director:
                     lines.append(f"  #{i} shot_id={x.id} '{x.title}' {x.mode} {x.duration_s:g}s [{status}{stale}] "
                                  f"{x.description[:120]} | pictures: {pics or '-'}")
             refs = s.exec(select(m.Reference).order_by(m.Reference.id)).all()
-            streamed = [r for r in refs if "mister" in (r.tags or []) and r.collection.startswith("MiSTer")]
+            streamed = [r for r in refs if any(t in (r.tags or []) and r.collection.startswith(n)
+                                               for t, n in STREAM_SOURCES.items())]
             refs = [r for r in refs if r not in streamed]
             label = "IMAGES" if image_only else "REFERENCES"
             lines.append(f"{label} ({len(refs)}):" if refs else f"{label}: none yet")
             if streamed:
-                lines.append(f"  (+{len(streamed)} MiSTer-mode images in {len({r.collection for r in streamed})} "
+                lines.append(f"  (+{len(streamed)} MiSTer/Reimagine-mode images in {len({r.collection for r in streamed})} "
                              "collection(s), not listed; search_references finds them)")
             for r in refs[-60:]:
                 v = s.get(m.RefVersion, r.current_version_id) if r.current_version_id else None
@@ -113,7 +116,7 @@ class Director:
                     lines.append(f"COMIC comic_id={c.id} '{c.title}': pages (ref_ids in order) "
                                  + (", ".join(str(p.ref_id) for p in pages) or "none yet"))
             jobs = s.exec(select(m.Job).where(m.Job.state.in_(["queued", "running"]))).all()
-            jobs = [j for j in jobs if j.kind != "mister_image"]
+            jobs = [j for j in jobs if j.kind not in STREAM_JOB_KINDS]
             if jobs:
                 lines.append("ACTIVE JOBS: " + "; ".join(f"#{j.id} {j.kind} {j.state} {int(j.progress * 100)}% {j.message[:60]}"
                                                          for j in jobs))

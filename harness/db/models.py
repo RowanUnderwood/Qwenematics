@@ -66,7 +66,7 @@ class RefVersion(SQLModel, table=True):
     ref_id: int = Field(index=True, foreign_key="reference.id")
     n: int = 1
     file_id: Optional[int] = Field(default=None, foreign_key="filerec.id")
-    source: str = "generated"              # generated | uploaded | frame_grab | mister | captioned
+    source: str = "generated"              # generated | uploaded | frame_grab | mister | reimagine | captioned
     prompt: str = ""
     params: dict[str, Any] = _json(dict)
     workflow: str = ""                     # "<id>@<version>"

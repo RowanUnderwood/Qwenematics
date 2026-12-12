@@ -27,6 +27,7 @@ export const app = $state({
   impact: null,           // pending ref-version decision {ref_id, version_id, shots}
   comics: [],             // [{comic_id, title, pages: [{ref_id, name, file_id, text}]}]
   mister: { state: 'idle' },   // MiSTer session status (events 'mister')
+  reimagine: { state: 'idle' },   // Reimagine session status (events 'reimagine')
   reader: null,           // comic being read: {comic_id, page}
   viewList: null,         // ref ids the lightbox's arrows step through (the Images tab's current list)
 })
@@ -75,6 +76,7 @@ export const load = {
   },
   async comics() { if (app.project) app.comics = imageOnly() ? await api.get('/api/comics') : [] },
   async mister() { if (app.project) app.mister = (await api.get('/api/mister')).status },
+  async reimagine() { if (app.project) app.reimagine = (await api.get('/api/reimagine')).status },
   async shots() { if (app.project) app.shots = await api.get('/api/shots') },
   async bible() { if (app.project) app.bible = await api.get('/api/bible') },
   async jobs() { if (app.project) app.jobs = await api.get('/api/jobs') },
@@ -92,9 +94,9 @@ export const load = {
     await Promise.all([load.projects(), load.workflows()])
     if (app.project) {
       await Promise.all([load.refs(), load.shots(), load.bible(), load.jobs(), load.chat(), load.psettings(), load.exports(),
-                         load.comics(), load.mister()])
+                         load.comics(), load.mister(), load.reimagine()])
     } else {
-      app.refs = []; app.shots = []; app.bible = []; app.jobs = []; app.chat = []; app.comics = []; app.mister = { state: 'idle' }
+      app.refs = []; app.shots = []; app.bible = []; app.jobs = []; app.chat = []; app.comics = []; app.mister = { state: 'idle' }; app.reimagine = { state: 'idle' }
     }
   },
 }
@@ -147,9 +149,9 @@ function wire(e) {
     }
     case 'comic':
       soon('comics', load.comics); break
-    case 'mister': {
+    case 'mister': case 'reimagine': {
       const { kind, ...st } = e
-      app.mister = st
+      app[kind] = st
       break
     }
     case 'ref_impact':
@@ -220,4 +222,19 @@ export async function enterFullscreen() {
 }
 export function leaveFullscreen() {
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {})
+}
+
+// A live session's viewer in its own window (#viewer=mister|reimagine), e.g. fullscreen on a second monitor.
+// otherScreen places it on a monitor this window isn't on (Window Management API; Chromium asks first).
+export const canPlaceOnOtherScreen = () => 'getScreenDetails' in window && window.screen?.isExtended
+export async function openViewer(kind, otherScreen = false) {
+  let feat = 'popup,width=960,height=600'
+  if (otherScreen && canPlaceOnOtherScreen()) {
+    try {
+      const d = await window.getScreenDetails()
+      const s = d.screens.find((x) => x !== d.currentScreen)
+      if (s) feat = `popup,left=${s.availLeft},top=${s.availTop},width=${s.availWidth},height=${s.availHeight}`
+    } catch {}
+  }
+  if (!window.open(`/#viewer=${kind}`, `qw-viewer-${kind}`, feat)) toast('The browser blocked the pop-up: allow pop-ups for this page', 'error')
 }

@@ -9,7 +9,7 @@ import pytest
 from PIL import Image
 from sqlmodel import select
 
-from harness import gallery, mister, mister_mode
+from harness import gallery, live_mode, mister, mister_mode
 from harness.core import HarnessError
 from harness.db import models as m
 from harness.db.project import Project
@@ -46,7 +46,7 @@ def test_dhash_sees_change_but_not_noise():
             other.putpixel((x, y), ((x * 4) % 256, (y * 5) % 256, 0))
     buf = io.BytesIO()
     other.save(buf, "PNG")
-    assert mister.hamming(a, mister.dhash(buf.getvalue())) > mister_mode.UNCHANGED_BITS
+    assert mister.hamming(a, mister.dhash(buf.getvalue())) > live_mode.UNCHANGED_BITS
 
 
 def test_display_image_stretches_raw_frames():
@@ -195,7 +195,7 @@ def test_session_makes_quiet_images_in_one_collection(pipeline, monkeypatch, tmp
         flush = p.capture()
         link = FakeLink([_png((200, 0, 0)), _png((200, 0, 0)), _png((0, 0, 200), (64, 48))])
         monkeypatch.setattr(mister, "MisterLink", lambda cfg, host: link)
-        monkeypatch.setattr(mister_mode, "IDLE_WAIT_S", 0)
+        monkeypatch.setattr(live_mode, "IDLE_WAIT_S", 0)
         await h.mister_start("m", "stay close", in_flight=1)
         with pytest.raises(HarnessError, match="already running"):
             await h.mister_start("m", "x")

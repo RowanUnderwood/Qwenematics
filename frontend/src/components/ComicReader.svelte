@@ -1,8 +1,8 @@
 <script>
   // Reads a comic page by page: large view or fullscreen, arrow keys to turn pages.
   // Edit mode reorders (drag) and removes pages.
-  import { api } from '../lib/api.js'
-  import { app, guard, fileSrc, thumbSrc, enterFullscreen, leaveFullscreen } from '../lib/state.svelte.js'
+  import { api, download } from '../lib/api.js'
+  import { app, guard, toast, fileSrc, thumbSrc, enterFullscreen, leaveFullscreen } from '../lib/state.svelte.js'
   import Stage from './Stage.svelte'
 
   let rd = $derived(app.reader)
@@ -13,6 +13,8 @@
   let full = $state(false)
   let editing = $state(false)
   let dragFrom = $state(null)
+  let exp = $state(null)            // export panel: { size, hold_s, title_page }
+  let exporting = $state('')
 
   $effect(() => { if (rd && !comic) close() })      // the comic was deleted
   $effect(() => { if (!rd && full) { full = false; leaveFullscreen() } })
@@ -52,6 +54,12 @@
     dragFrom = null
     await guard(() => api.put(`/api/comics/${comic.comic_id}/order`, { ref_ids: ids }))
   }
+  async function runExport(format) {
+    exporting = format
+    const name = await guard(() => download(`/api/comics/${comic.comic_id}/export`, { format, ...exp }))
+    exporting = ''
+    if (name) { toast(`Saved ${name}`); exp = null }
+  }
   async function rename() {
     const t = prompt('Comic title:', comic.title)
     if (t) await guard(() => api.put(`/api/comics/${comic.comic_id}`, { title: t }))
@@ -74,12 +82,29 @@
         <strong class="grow">{comic.title} <span class="muted">· page {pages.length ? page + 1 : 0} / {pages.length}</span></strong>
         {#if !full}
           <button onclick={() => (editing = !editing)}>{editing ? 'Done' : 'Edit pages'}</button>
+          <button onclick={() => (exp = exp ? null : { size: 'feed', hold_s: 4, title_page: true })} disabled={!pages.length}
+            title="Save the comic as one file to share">Export ▾</button>
           <button onclick={rename}>Rename…</button>
           <button class="danger" onclick={del}>Delete comic…</button>
         {/if}
         <button onclick={toggleFull} title="Fullscreen (F)">⛶</button>
         <button onclick={close} title="Close (Esc)">✕</button>
       </div>
+      {#if exp && !full}
+        <div class="export row">
+          <button class="primary" onclick={() => runExport('pdf')} disabled={!!exporting}
+            title="Every page at full size; opens on any phone or computer">{exporting === 'pdf' ? 'Making PDF…' : 'PDF'}</button>
+          <button class="primary" onclick={() => runExport('mp4')} disabled={!!exporting}
+            title="A slideshow video that posts on any social site">{exporting === 'mp4' ? 'Making video…' : 'MP4 video'}</button>
+          <label class="row muted">video frame
+            <select bind:value={exp.size}>
+              <option value="feed">4:5 feed (1080×1350)</option><option value="story">9:16 story/reel (1080×1920)</option>
+              <option value="square">1:1 square (1080×1080)</option><option value="source">page size</option>
+            </select></label>
+          <label class="row muted">seconds per page <input type="number" min="1" max="20" step="0.5" bind:value={exp.hold_s} style="width:60px" /></label>
+          <label class="row muted"><input type="checkbox" bind:checked={exp.title_page} /> title page</label>
+        </div>
+      {/if}
       {#if editing}
         <div class="pages scroll">
           {#each comic.pages as p, i (p.ref_id)}
@@ -117,6 +142,7 @@
     border: 1px solid var(--line); overflow: hidden; }
   .full .box { width: 100vw; height: 100vh; border: 0; border-radius: 0; }
   .bar { padding: 8px 10px; border-bottom: 1px solid var(--line); }
+  .export { padding: 6px 10px; border-bottom: 1px solid var(--line); background: var(--panel2); flex-wrap: wrap; }
   .full .bar { padding: 4px 8px; }
   .read { flex: 1; min-height: 0; position: relative; background: #000; }
   .read.empty { display: grid; place-items: center; }

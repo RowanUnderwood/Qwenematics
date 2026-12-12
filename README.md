@@ -57,6 +57,7 @@ In an image-only project, ask Qwen for a comic, or use **+ New comic** at the to
 - **Text:** **Text…** (on a card or in the viewer) burns a narration box or speech balloon onto the image, at the top or bottom, as a new version. The clean render is kept, so editing or emptying a box redraws from it. Krea misspells long text, so Qwen keeps words out of the pictures and letters them this way.
 - **No reference images:** Krea can't use one image to make another, so Qwen describes recurring characters in the same words on every page instead of making character sheets.
 - **Font:** Comic Sans Bold, else Arial. Drop a `.ttf` into `assets/fonts/` to use your own.
+- **Export:** **Export ▾** in the comic reader saves the comic as one file. **PDF** keeps every page at full size and opens on any phone or computer. **MP4 video** is a slideshow that posts on any social site: pick a 4:5 feed, 9:16 story/reel, 1:1 or page-size frame, and the seconds per page. Pages that don't fill the frame sit on a blurred copy of themselves. Both can start with a title page. Files are made under `cache/exports/` and downloaded by the browser.
 
 ### MiSTer Inspired mode
 
@@ -66,6 +67,19 @@ The **MiSTer** tab turns a live MiSTer screen into a stream of new images in an 
 - **On the MiSTer:** it writes only `/tmp/qwen_mister_shot.py` and deletes only the screenshots it took. The SSH options in the config (strict host keys, batch mode) are used as they are.
 - **Speed:** one render per screenshot, with no critic. **At once** sets how many renders run in parallel. A new screenshot is taken only when a render slot frees up, so images stay close to what's on screen. Screens that haven't changed, and the MiSTer menu, are skipped.
 - **Storage:** each session is a collection in the Images tab, and each image keeps its screenshot (deleted with the image). These images don't post chat lines or auto-reviews; the chat gets one summary when the session stops.
+
+- **Pop-out viewer:** **⧉ Pop out viewer** opens the viewer in its own window; drag it to any monitor and press **F**.
+
+### Reimagine
+
+The **Reimagine** tab does the same with any program's window: a video player (VLC, mpv, MPC-HC), a browser playing YouTube, a game. Watch the video with its sound in one window and the reimagined frames in the other, side by side, or each fullscreen on its own monitor (**⧉ Pop out viewer**, then **F**; **⧉ Other monitor** places it for you in Chrome or Edge).
+
+- **Source:** pick the window from the list of running programs (↻ refreshes it). Windows titled "Qwenematics" aren't offered, so the viewer can't reimagine itself. A minimized window can't be captured; one hidden behind others usually can.
+- **Crop:** **Capture preview**, then drag a box around the video to leave out the player's menus and controls. **Trim black bars** cuts letterboxing off each frame.
+- **Continuity:** Qwen sees the last frame's description, so recurring people and places keep one look.
+- **Lag:** each image lands some 15–40 s after its frame (Qwen's description and one Krea render). **At once** gives more images, not less lag.
+- **Black frames:** protected (DRM) video, such as Netflix in a browser, captures as black. A few players draw video in an overlay that capture can't see, so switch their video output (VLC: Tools → Preferences → Video → Output). The session skips short black stretches and stops with a message after about 30 s of them.
+- Like MiSTer mode, it needs an image-only project, and only one live session (MiSTer or Reimagine) runs at a time.
 
 ### Slideshow
 

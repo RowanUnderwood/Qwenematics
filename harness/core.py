@@ -22,7 +22,7 @@ from sqlmodel import select
 from .comfy.client import ComfyClient
 from .comfy.manifest import Registry, WorkflowError
 from .comfy.runner import Runner
-from .config import Settings, get_settings, load_state, save_state
+from .config import ROOT, Settings, get_settings, load_state, save_state
 from .db import deps
 from .db import models as m
 from .db.project import Project, next_id
@@ -72,6 +72,7 @@ class Harness:
         self.queue: JobQueue | None = None
         self.picks: dict[int, tuple[asyncio.Event, list]] = {}    # job id -> (event, [chosen render id])
         self.mister_session = None                                # mister_mode.MisterSession while one runs
+        self.reimagine_session = None                             # reimagine_mode.ReimagineSession while one runs
         self.krea_on_video: list[str] = ["video server not checked yet"]   # problems running Krea there
         g = s.gpu_sharing
         self.extra = [n for n, c in s.servers.items() if c.get("role") == "extra"]
@@ -253,6 +254,7 @@ class Harness:
 
     async def close_project(self):
         await self.mister_stop("the project was closed")
+        await self.reimagine_stop("the project was closed")
         if self.queue:
             await self.queue.stop()
         if self.project:
@@ -283,8 +285,7 @@ class Harness:
         from .mister_mode import MisterSession
         if not self.image_only():
             raise HarnessError("MiSTer mode adds images to an image-only project: open or create one first")
-        if self.mister_session and self.mister_session.state in ("starting", "running"):
-            raise HarnessError(f"a MiSTer session on {self.mister_session.host} is already running")
+        self._no_live_session()
         wv = self.registry.get(IMAGE_WF)
         if not wv.usable:
             raise HarnessError(f"{wv.key} is not usable: {wv.problems[:3]}")
@@ -299,6 +300,55 @@ class Harness:
         if sess and sess.state in ("starting", "running"):
             await sess.stop(reason)
         return self.mister_status()
+
+    def _no_live_session(self):
+        """One live session at a time: MiSTer and Reimagine both want every image GPU."""
+        for sess in (self.mister_session, self.reimagine_session):
+            if sess and sess.live:
+                raise HarnessError(f"a {sess.NOUN} session on {sess.source_name} is already running: stop it first")
+
+    # ------------------------------------------------------------ Reimagine mode
+    REIMAGINE_META = "reimagine"
+    REIMAGINE_KEYS = ("window", "preset", "instructions", "in_flight", "skip_unchanged", "trim", "crop")
+
+    def reimagine_prefs(self) -> dict:
+        """The project's Reimagine panel choices. `window` is {exe, title}: hwnds don't survive a restart."""
+        with self.p().session() as s:
+            row = s.get(m.Meta, self.REIMAGINE_META)
+        prefs = {"window": None, "preset": "faithful", "instructions": roles.REIMAGINE_PRESETS["faithful"],
+                 "in_flight": 2, "skip_unchanged": True, "trim": True, "crop": None}
+        return {**prefs, **(json.loads(row.value) if row else {})}
+
+    def set_reimagine_prefs(self, prefs: dict):
+        keep = {k: prefs[k] for k in self.REIMAGINE_KEYS if k in prefs}
+        if isinstance(keep.get("window"), dict):
+            keep["window"] = {k: keep["window"].get(k) for k in ("exe", "title")}
+        with self.p().session() as s:
+            s.merge(m.Meta(key=self.REIMAGINE_META, value=json.dumps({**self.reimagine_prefs(), **keep})))
+
+    def reimagine_status(self) -> dict:
+        return self.reimagine_session.status() if self.reimagine_session else {"state": "idle"}
+
+    async def reimagine_start(self, window: dict, instructions: str, in_flight: int = 2, skip_unchanged: bool = True,
+                              trim: bool = True, crop: dict | None = None) -> dict:
+        from .reimagine_mode import ReimagineSession
+        if not self.image_only():
+            raise HarnessError("Reimagine adds images to an image-only project: open or create one first")
+        self._no_live_session()
+        wv = self.registry.get(IMAGE_WF)
+        if not wv.usable:
+            raise HarnessError(f"{wv.key} is not usable: {wv.problems[:3]}")
+        self.set_reimagine_prefs({"window": window, "instructions": instructions, "in_flight": in_flight,
+                                  "skip_unchanged": skip_unchanged, "trim": trim, "crop": crop})
+        self.reimagine_session = ReimagineSession(self, window, instructions, in_flight, skip_unchanged, trim, crop)
+        self.reimagine_session.start()
+        return self.reimagine_status()
+
+    async def reimagine_stop(self, reason: str = "stopped") -> dict:
+        sess = self.reimagine_session
+        if sess and sess.live:
+            await sess.stop(reason)
+        return self.reimagine_status()
 
     def p(self) -> Project:
         if self.project is None:
@@ -761,6 +811,38 @@ class Harness:
                 s.add(pages[rid])
         bus.publish("comic", id=comic_id)
 
+    EXPORT_DIR = ROOT / "cache" / "exports"
+
+    def comic_export(self, comic_id: int, fmt: str = "pdf", size: str = "feed", hold_s: float = 4.0,
+                     title_page: bool = True) -> tuple[Path, str]:
+        """(file, download name). Blocking (ffmpeg): call it in a thread."""
+        from .render import comic_export as cx
+        self._require_comics()
+        if fmt not in ("pdf", "mp4"):
+            raise HarnessError("format must be pdf or mp4")
+        if size not in cx.SIZES:
+            raise HarnessError(f"size must be one of {', '.join(cx.SIZES)}")
+        proj = self.p()
+        comic = next((c for c in self.comics() if c["comic_id"] == comic_id), None)
+        if comic is None:
+            raise HarnessError(f"no comic {comic_id}")
+        paths = []
+        with proj.session() as s:
+            for pg in comic["pages"]:
+                f = s.get(m.FileRec, pg["file_id"]) if pg["file_id"] else None
+                if f is None or not proj.abspath(f).is_file():
+                    raise HarnessError(f"page '{pg['name']}' has no image yet")
+                paths.append(proj.abspath(f))
+        if not paths:
+            raise HarnessError("the comic has no pages")
+        slug = re.sub(r"[^\w\- ]+", "", comic["title"]).strip()[:60] or "comic"
+        dest = self.EXPORT_DIR / f"{re.sub(r'[^\w-]+', '_', proj.root.name)}_{comic_id}.{fmt}"
+        if fmt == "pdf":
+            cx.to_pdf(paths, comic["title"], dest, title_page)
+        else:
+            cx.to_mp4(paths, comic["title"], dest, cx.SIZES[size], hold_s, title_card_on=title_page)
+        return dest, f"{slug}.{fmt}"
+
     def import_reference_file(self, src: Path, name: str, kind: str, description: str = "",
                               ref_id: int | None = None) -> int:
         """A user-supplied image becomes a reference version (source=uploaded)."""
@@ -792,8 +874,8 @@ class Harness:
                        make_current: bool = True, given_caption: dict | None = None, quiet: bool = False,
                        source_file_id: int | None = None, source: str = "generated") -> dict:
         """`given_caption` ({caption, tags}) skips the caption call. `quiet` posts no chat
-        event and no auto-review (MiSTer mode makes one image every few seconds).
-        `source_file_id` is the picture this one was made from (a MiSTer screenshot)."""
+        event and no auto-review (MiSTer and Reimagine make one image every few seconds).
+        `source_file_id` is the picture this one was made from (a MiSTer or Reimagine capture)."""
         proj = self.p()
         wv = self.registry.get(IMAGE_WF)
         if not wv.usable:

@@ -44,7 +44,7 @@ def _columns(con, table: str) -> set[str]:
 def images(projects_root: Path, project: str | None = None, collection: str | None = None,
            versions: str = "current", sources: bool = False) -> list[dict]:
     """Images of one project (or all, when project is None or 'all'), oldest first.
-    versions: 'current' (each image's current version) or 'all'. sources: add MiSTer screenshots."""
+    versions: 'current' (each image's current version) or 'all'. sources: add MiSTer and Reimagine screenshots."""
     root = Path(projects_root)
     dirs = [project_dir(root, project)] if project and project != "all" else \
         sorted(d.parent for d in root.glob("*/project.db"))

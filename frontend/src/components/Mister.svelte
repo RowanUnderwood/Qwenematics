@@ -1,8 +1,8 @@
 <script>
   import { onMount } from 'svelte'
   import { api } from '../lib/api.js'
-  import { app, guard, toast, fileSrc, imageOnly, stagePrefs, saveStagePrefs, TRANSITIONS, enterFullscreen, leaveFullscreen } from '../lib/state.svelte.js'
-  import Stage from './Stage.svelte'
+  import { app, guard, toast, imageOnly, stagePrefs, saveStagePrefs, TRANSITIONS, openViewer, canPlaceOnOtherScreen } from '../lib/state.svelte.js'
+  import LiveView from './LiveView.svelte'
   import Media from './Media.svelte'
 
   let info = $state(null)            // /api/mister: hosts, presets, prefs, configured
@@ -10,22 +10,17 @@
   let test = $state(null)            // last connection test result
   let testing = $state(false)
   let starting = $state(false)
-  let showSource = $state(false)
-  let full = $state(false)
-  let idle = $state(false)
-  let idleTimer = null
+  let view = $state(null)
 
   let st = $derived(app.mister || { state: 'idle' })
   let live = $derived(st.state === 'running' || st.state === 'starting')
   let latest = $derived(st.latest)
-  let shown = $derived(latest ? (showSource && latest.source_file_id ? latest.source_file_id : latest.file_id) : null)
   let recent = $derived(st.collection ? app.refs.filter((r) => r.collection === st.collection && r.file_id).slice(-14).reverse() : [])
 
   onMount(async () => {
     info = await guard(() => api.get('/api/mister'))
     if (info?.prefs) form = { ...info.prefs, host: info.prefs.host || info.hosts[0]?.name || '' }
     if (info?.status) app.mister = info.status
-    return () => { clearTimeout(idleTimer); if (full) leaveFullscreen() }
   })
 
   async function save() { if (form && app.project) await guard(() => api.put('/api/mister', form)) }
@@ -50,24 +45,9 @@
     const r = await guard(() => api.post('/api/mister/stop'))
     if (r) app.mister = r
   }
-  async function toggleFull() {
-    if (full) { full = false; leaveFullscreen() } else { full = true; poke(); await enterFullscreen() }
-  }
-  function fsChange() { if (!document.fullscreenElement) full = false }
-  function poke() { idle = false; clearTimeout(idleTimer); idleTimer = setTimeout(() => (idle = true), 2500) }
-  function key(e) {
-    if (app.tab !== 'mister' || app.lightbox || app.reader || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target?.tagName)) return
-    if (e.key === 'f' || e.key === 'F') { e.preventDefault(); toggleFull() }
-    else if (e.key === 's' || e.key === 'S') { e.preventDefault(); showSource = !showSource }
-    else if (e.key === 'Escape' && full) { full = false; leaveFullscreen() }
-    poke()
-  }
   const stepText = (s) => ({ capturing: 'capturing the screen…', describing: 'Qwen is describing it…', rendering: 'rendering…',
                              ready: 'connected', connecting: 'connecting…' }[s] || s)
 </script>
-
-<svelte:window onkeydown={key} />
-<svelte:document onfullscreenchange={fsChange} />
 
 {#if !imageOnly()}
   <div class="pad col" style="max-width:560px">
@@ -115,7 +95,11 @@
         {:else}
           <button class="primary grow" onclick={start} disabled={starting || !form.host || !info.configured}>{starting ? 'Starting…' : '▶ Start'}</button>
         {/if}
-        <button onclick={toggleFull} disabled={!latest} title="Fullscreen (F)">⛶ Fullscreen</button>
+        <button onclick={() => view?.toggleFull()} disabled={!latest} title="Fullscreen (F)">⛶</button>
+      </div>
+      <div class="row">
+        <button class="grow" onclick={() => openViewer('mister')} title="The viewer in its own window: drag it to any monitor, then press F">⧉ Pop out viewer</button>
+        {#if canPlaceOnOtherScreen()}<button onclick={() => openViewer('mister', true)} title="Open the viewer on your other monitor">⧉ Other monitor</button>{/if}
       </div>
       <div class="status card col">
         <div class="row"><span class="badge {st.state === 'running' ? 'ok' : st.state === 'error' ? 'bad' : ''}">{st.state}</span>
@@ -139,24 +123,8 @@
         </div>
       {/if}
     </div>
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="view" class:full class:idle={full && idle} onmousemove={poke}>
-      {#if shown}
-        <Stage src={fileSrc(shown)} alt={latest.name} fit="contain">
-          <div class="over row">
-            <span class="cap">{showSource ? 'Screenshot' : latest.name}{latest.core ? ` · ${latest.core}` : ''}</span>
-            <div class="grow"></div>
-            {#if latest.source_file_id}<button class="small" onclick={() => (showSource = !showSource)} title="Screenshot / generated (S)">{showSource ? 'Show image' : 'Show screenshot'}</button>{/if}
-            <button class="small" onclick={toggleFull} title="Fullscreen (F)">⛶</button>
-          </div>
-          {#if full && live && st.step !== 'ready'}<div class="busy"></div>{/if}
-        </Stage>
-      {:else}
-        <div class="empty muted col">
-          <span>{live ? stepText(st.step) : 'Start a session: the newest image appears here, and stays until the next one is ready.'}</span>
-        </div>
-      {/if}
-    </div>
+    <LiveView bind:this={view} st={st} kind="mister" {stepText} sourceLabel="Screenshot"
+      empty="Start a session: the newest image appears here, and stays until the next one is ready." />
   </div>
 {/if}
 
@@ -164,17 +132,6 @@
   .split { flex: 1; min-height: 0; display: flex; }
   .side { width: 340px; flex-shrink: 0; padding: 12px; border-right: 1px solid var(--line); background: var(--panel); }
   .side h3 { margin: 6px 0 0; }
-  .view { flex: 1; min-width: 0; position: relative; background: #000; }
-  .view.full { position: fixed; inset: 0; z-index: 55; }
-  .view.idle { cursor: none; }
-  .view.idle .over { opacity: 0; }
-  .over { position: absolute; left: 0; right: 0; bottom: 0; padding: 8px 12px; background: linear-gradient(transparent, #000a);
-    transition: opacity .4s; }
-  .cap { font-size: 13px; text-shadow: 0 0 4px #000; }
-  .busy { position: absolute; right: 14px; top: 14px; width: 10px; height: 10px; border-radius: 50%; background: var(--accent);
-    animation: pulse 1.2s ease-in-out infinite; opacity: .6; }
-  @keyframes pulse { 50% { opacity: .1 } }
-  .empty { height: 100%; display: grid; place-items: center; text-align: center; padding: 20px; }
   .on { border-color: var(--accent); background: var(--accent2); }
   .small { font-size: 12px; }
   .err { color: var(--bad); word-break: break-word; }

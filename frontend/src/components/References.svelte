@@ -56,7 +56,8 @@
   // The lightbox's ↑/↓ step through what this tab shows, in this order.
   $effect(() => { app.viewList = sorted.map((r) => r.ref_id) })
 
-  const isCollapsed = (key, n) => collapsed[key] ?? (key.startsWith('MiSTer') && key !== app.mister?.collection && n > 12)
+  const isCollapsed = (key, n) => collapsed[key] ?? ((key.startsWith('MiSTer') || key.startsWith('Reimagine'))
+    && key !== app.mister?.collection && key !== app.reimagine?.collection && n > 12)
   const label = (key) => groupBy === 'collection' ? (key || (imgMode ? 'Images' : 'Unsorted')) : key
   function more(node, key) {         // load the next page as the end of a group scrolls into view
     const io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) limits[key] = (limits[key] || PAGE) + PAGE },
@@ -212,7 +213,7 @@
     <div class="ghead row">
       <button class="small fold" onclick={() => (collapsed[key] = !shut)} title={shut ? 'Show' : 'Hide'}>{shut ? '▸' : '▾'}</button>
       <h3>{label(key)} ({refs.length})</h3>
-      {#if key === app.mister?.collection && (app.mister?.state === 'running')}<span class="badge ok">live</span>{/if}
+      {#if (key === app.mister?.collection && app.mister?.state === 'running') || (key === app.reimagine?.collection && app.reimagine?.state === 'running')}<span class="badge ok">live</span>{/if}
       {#if selecting}<button class="small" onclick={() => selectGroup(refs)}>select all</button>{/if}
     </div>
     {#if shut}

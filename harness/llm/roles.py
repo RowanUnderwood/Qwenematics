@@ -323,14 +323,46 @@ async def describe_screenshot(llm: LLM, *, image_part: dict, instructions: str, 
     """One vision call: a MiSTer screenshot -> {name, prompt, caption, tags} with a ready Krea prompt."""
     task = [f"Running core: {core}" if core and core != "?" else "", f"Frame: {frame}" if frame else "",
             f"USER'S INSTRUCTIONS: {instructions.strip() or MISTER_PRESETS['faithful']}"]
+    return await _describe_capture(llm, "mister_describe.md", image_part, task, style,
+                                   _effort(llm, "mister"), "MiSTer scene")
+
+
+REIMAGINE_PRESETS = {
+    "faithful": "Stay close to the frame: the same scene, people, layout, camera angle and colours, "
+                "as a detailed high-quality still of that moment.",
+    "painted": "Keep the moment, people and composition, and paint it as a rich, textured oil painting "
+               "with visible brushwork and dramatic light.",
+    "anime": "Keep the moment, people and composition, and redraw it as a frame from a lavish hand-drawn "
+             "anime feature: clean line art, cel shading, painted backgrounds.",
+    "noir": "Keep the moment, people and composition, and turn it into a high-contrast black-and-white "
+            "film noir still: hard shadows, venetian-blind light, smoke and rain.",
+    "storybook": "Keep the moment and the people, and retell it as a gentle children's storybook "
+                 "illustration in soft watercolour and ink.",
+}
+
+
+async def describe_frame(llm: LLM, *, image_part: dict, instructions: str, style: str | None = None,
+                         frame: str | None = None, program: str | None = None,
+                         previous: str | None = None) -> dict[str, Any]:
+    """One vision call: a frame of a video playing in another program -> {name, prompt, caption, tags}.
+    `previous` is the last frame's caption, so recurring people and places keep one look."""
+    task = [f"Captured from: {program}" if program else "", f"Frame: {frame}" if frame else "",
+            f"PREVIOUS FRAME (keep recurring people and places consistent with it): {previous}" if previous else "",
+            f"USER'S INSTRUCTIONS: {instructions.strip() or REIMAGINE_PRESETS['faithful']}"]
+    return await _describe_capture(llm, "reimagine_describe.md", image_part, task, style,
+                                   (getattr(llm, "efforts", None) or {}).get("reimagine") or _effort(llm, "mister"), "Scene")
+
+
+async def _describe_capture(llm: LLM, prompt_name: str, image_part: dict, task: list[str], style: str | None,
+                            effort: str | None, default_name: str) -> dict[str, Any]:
     if style:
         task.append(f"LOCKED STYLE (use this exact line as the Style block):\n{style}")
-    msgs = [{"role": "system", "content": prompt_file("mister_describe.md")},
+    msgs = [{"role": "system", "content": prompt_file(prompt_name)},
             {"role": "user", "content": [image_part, {"type": "text", "text": "\n".join(t for t in task if t)}]}]
-    out = await llm.json_call(msgs, max_tokens=8000, effort=_effort(llm, "mister"))
+    out = await llm.json_call(msgs, max_tokens=8000, effort=effort)
     prompt = str(out.get("prompt") or "").strip()
     if not prompt:
-        raise LLMError("Qwen described the screenshot without a prompt")
+        raise LLMError("Qwen described the picture without a prompt")
     tags = [str(t).lower()[:30] for t in (out.get("tags") or []) if str(t).strip()][:8]
-    return {"name": str(out.get("name") or "MiSTer scene").strip()[:60], "prompt": style_lib.enforce_style(prompt, style),
+    return {"name": str(out.get("name") or default_name).strip()[:60], "prompt": style_lib.enforce_style(prompt, style),
             "caption": str(out.get("caption") or "").strip()[:400], "tags": tags}

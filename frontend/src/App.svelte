@@ -11,6 +11,7 @@
   import Settings from './components/Settings.svelte'
   import Lightbox from './components/Lightbox.svelte'
   import Mister from './components/Mister.svelte'
+  import Reimagine from './components/Reimagine.svelte'
   import Slideshow from './components/Slideshow.svelte'
   import ComicReader from './components/ComicReader.svelte'
   import ImpactDialog from './components/ImpactDialog.svelte'
@@ -19,7 +20,7 @@
 
   const tabs = [
     ['chat', 'Chat'], ['refs', 'Reference images'], ['shots', 'Shots & video'], ['timeline', 'Timeline'],
-    ['bible', 'Story bible'], ['mister', 'MiSTer'], ['slideshow', 'Slideshow'], ['jobs', 'Jobs'], ['settings', 'Settings'],
+    ['bible', 'Story bible'], ['mister', 'MiSTer'], ['reimagine', 'Reimagine'], ['slideshow', 'Slideshow'], ['jobs', 'Jobs'], ['settings', 'Settings'],
   ]
   const NO_PROJECT_TABS = ['settings', 'slideshow']
   const VIDEO_TABS = ['shots', 'timeline', 'bible']
@@ -98,7 +99,7 @@
         {@const greyed = imageOnly() && VIDEO_TABS.includes(id)}
         <button class:on={app.tab === id} disabled={greyed} onclick={() => (app.tab = id)}
                 title={greyed ? 'Not available in an image-only project. You can upgrade it in Settings.' : undefined}>
-          {id === 'refs' && imageOnly() ? 'Images' : label}{#if id === 'jobs' && activeJobs}<span class="badge warn">{activeJobs}</span>{/if}{#if id === 'mister' && (app.mister?.state === 'running' || app.mister?.state === 'starting')}<span class="badge ok">live</span>{/if}
+          {id === 'refs' && imageOnly() ? 'Images' : label}{#if id === 'jobs' && activeJobs}<span class="badge warn">{activeJobs}</span>{/if}{#if (id === 'mister' || id === 'reimagine') && (app[id]?.state === 'running' || app[id]?.state === 'starting')}<span class="badge ok">live</span>{/if}
         </button>
       {/each}
     </nav>
@@ -128,6 +129,7 @@
     {:else if app.tab === 'timeline'}<Timeline />
     {:else if app.tab === 'bible'}<Bible />
     {:else if app.tab === 'mister'}<Mister />
+    {:else if app.tab === 'reimagine'}<Reimagine />
     {:else if app.tab === 'slideshow'}<Slideshow />
     {:else if app.tab === 'jobs'}<Jobs />
     {:else if app.tab === 'settings'}<Settings />

@@ -13,14 +13,14 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, UploadFile, WebSocket, WebSocketDisconnect, File, Form
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 import httpx
 from PIL import Image
 from pydantic import BaseModel
 from sqlmodel import select
 
-from . import gallery, mister, power, procs, styles
+from . import gallery, mister, power, procs, styles, winshot
 from .config import ROOT, load_state, normalize_llm_url, save_state
 from .core import DEFAULT_PROJECT_SETTINGS, Harness, HarnessError
 from .db import deps
@@ -731,6 +731,23 @@ async def reorder_pages(comic_id: int, p: PagesIn):
     return {"ok": True}
 
 
+class ExportIn(BaseModel):
+    format: str = "pdf"
+    size: str = "feed"
+    hold_s: float = 4.0
+    title_page: bool = True
+
+
+@app.post("/api/comics/{comic_id}/export")
+async def export_comic(comic_id: int, e: ExportIn):
+    proj()
+    try:
+        path, name = await asyncio.to_thread(H.comic_export, comic_id, e.format, e.size, e.hold_s, e.title_page)
+    except RuntimeError as err:                 # ffmpeg
+        raise HarnessError(str(err))
+    return FileResponse(path, filename=name, headers=NO_CACHE)
+
+
 # ------------------------------------------------------------------ MiSTer Inspired mode
 class MisterIn(BaseModel):
     host: str | None = None
@@ -783,6 +800,84 @@ async def mister_start(b: MisterIn):
 @app.post("/api/mister/stop")
 async def mister_stop():
     return await H.mister_stop()
+
+
+# ------------------------------------------------------------------ Reimagine mode
+class ReimagineIn(BaseModel):
+    hwnd: int | None = None
+    preset: str | None = None
+    instructions: str | None = None
+    in_flight: int | None = None
+    skip_unchanged: bool | None = None
+    trim: bool | None = None
+    crop: dict | None = None
+    clear_crop: bool = False
+
+
+def _window(hwnd: int | None) -> dict:
+    """Only a window the list offers (never our own, never a 'Qwenematics' one)."""
+    found = next((x for x in winshot.list_windows() if x["hwnd"] == hwnd), None) if hwnd else None
+    if found is None:
+        raise HarnessError("that window is gone: refresh the list and pick it again")
+    return found
+
+
+def _reimagine_prefs(b: ReimagineIn) -> dict:
+    d = b.model_dump(exclude_none=True, exclude={"hwnd", "clear_crop"})
+    if b.clear_crop:
+        d["crop"] = None
+    return d
+
+
+@app.get("/api/reimagine")
+async def reimagine_info():
+    from .llm.roles import REIMAGINE_PRESETS
+    wins = await asyncio.to_thread(winshot.list_windows)
+    prefs = H.reimagine_prefs() if H.project else None
+    pick = winshot.find(wins, *(((prefs or {}).get("window") or {}).get(k) for k in ("exe", "title")))
+    return {"available": winshot.available(), "windows": wins, "presets": REIMAGINE_PRESETS, "prefs": prefs,
+            "selected": pick["hwnd"] if pick else None, "status": H.reimagine_status()}
+
+
+@app.get("/api/reimagine/windows")
+async def reimagine_windows():
+    return await asyncio.to_thread(winshot.list_windows)
+
+
+@app.put("/api/reimagine")
+async def reimagine_prefs(b: ReimagineIn):
+    proj()
+    d = _reimagine_prefs(b)
+    if b.hwnd:
+        d["window"] = _window(b.hwnd)
+    H.set_reimagine_prefs(d)
+    return H.reimagine_prefs()
+
+
+@app.get("/api/reimagine/preview")
+async def reimagine_preview(hwnd: int):
+    """One whole-window capture (no crop, no trim), for checking the window and drawing the crop."""
+    win = _window(hwnd)
+    try:
+        g = await asyncio.to_thread(winshot.capture, win["hwnd"], False, None)
+    except winshot.WinshotError as e:
+        raise HarnessError(str(e))
+    return Response(g.png, media_type="image/png", headers={**NO_CACHE, "X-Black": "1" if g.black else "0"})
+
+
+@app.post("/api/reimagine/start")
+async def reimagine_start(b: ReimagineIn):
+    proj()
+    win = _window(b.hwnd)
+    prefs = {**H.reimagine_prefs(), **_reimagine_prefs(b)}
+    await H.ensure_object_info("image")
+    return await H.reimagine_start(win, prefs["instructions"], int(prefs["in_flight"]), bool(prefs["skip_unchanged"]),
+                                   bool(prefs["trim"]), prefs.get("crop"))
+
+
+@app.post("/api/reimagine/stop")
+async def reimagine_stop():
+    return await H.reimagine_stop()
 
 
 # ------------------------------------------------------------------ gallery (every project, read-only)
